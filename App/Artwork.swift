@@ -23,6 +23,12 @@ actor Artwork {
         memory.totalCostLimit = 48 * 1024 * 1024
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
     }
+    func clear() {
+        memory.removeAllObjects()
+        absent = []
+        let fm = FileManager.default
+        for file in (try? fm.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: file) }
+    }
     // Only trim Mizzle's own thumbnail directory. The music source is never a target.
     private func trimCovers() {
         let fm = FileManager.default

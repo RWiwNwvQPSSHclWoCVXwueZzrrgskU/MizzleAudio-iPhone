@@ -67,10 +67,11 @@ struct Home: View {
         } message: { Text(message ?? "") }
     }
     private func stack<BodyContent:View>(@ViewBuilder content: () -> BodyContent) -> some View {
-        NavigationStack { content() }
-            .safeAreaInset(edge:.bottom,spacing:0) {
-                if player.track != nil { MiniPlayer { full = true } }
-            }
+        // The page ends where the player bar begins, so the last row can always be reached.
+        VStack(spacing:0) {
+            NavigationStack { content() }
+            if player.track != nil { MiniPlayer { full = true } }
+        }
     }
 }
 
@@ -135,6 +136,8 @@ struct Options: View {
     @EnvironmentObject private var look: Look
     @Binding var picker: Bool
     @State private var confirmRefresh = false
+    @State private var confirmFolder = false
+    @State private var confirmReset = false
     var body: some View {
         Form {
             Group { sections }.listRowBackground(look.surface)
@@ -163,7 +166,16 @@ struct Options: View {
                 if library.scanning { ScanStatus() }
                 else {
                     Button("Rescan music folder") { library.rescan() }
-                    Button("Choose another folder") { picker = true }
+                    Button("Choose another folder") { confirmFolder = true }
+                        .confirmationDialog("Switch to another music folder?", isPresented: $confirmFolder, titleVisibility: .visible) {
+                            Button("Choose folder") {
+                                // Let this message close before Files opens.
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { picker = true }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Its albums replace the ones you see now. Your music files stay where they are. Playlists and favourites belong to each folder, and come back when you choose it again.")
+                        }
                 }
             }
             Section("Albums") {
@@ -206,7 +218,20 @@ struct Options: View {
                 Text("The music stays in place. Only the index, artwork cache and your settings are stored here.")
             }.font(.subheadline).foregroundStyle(.secondary)
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.1.5")
+                Button("Start again", role: .destructive) { confirmReset = true }
+                    .confirmationDialog("Start Mizzle Audio from the beginning?", isPresented: $confirmReset, titleVisibility: .visible) {
+                        Button("Erase and start again", role: .destructive) {
+                            player.startAgain()
+                            look.skin = .mizzle
+                            library.startAgain()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This erases your playlists, favourites, saved album tags and settings in Mizzle, and can’t be undone. Your music files are not touched.")
+                    }
+            } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
+            Section {
+                LabeledContent("Mizzle Audio for iPhone",value:"0.1.8")
             }
     }
 }

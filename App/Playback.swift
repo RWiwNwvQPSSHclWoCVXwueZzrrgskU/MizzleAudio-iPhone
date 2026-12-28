@@ -305,11 +305,11 @@ final class Player: NSObject, ObservableObject {
         guard let root, let track else { return }
         placeSaved = Date()
         let place = Lineup.Place(key: root.key, path: track.path, index: index, seconds: clock.seconds, duration: duration)
-        UserDefaults.standard.set(try? JSONEncoder().encode(place), forKey: "place")
+        UserDefaults.standard.set(try? JSONEncoder().encode(place), forKey: "place-" + root.key)
     }
     /// Shows the last song, ready to go on from the same spot. It never starts by itself.
     func restore(_ songs: [String: Track], root: MusicRoot?, stamp: Date?) {
-        guard let root, track == nil, let data = UserDefaults.standard.data(forKey: "place"),
+        guard let root, track == nil, let data = UserDefaults.standard.data(forKey: "place-" + root.key) ?? UserDefaults.standard.data(forKey: "place"),
               let place = try? JSONDecoder().decode(Lineup.Place.self, from: data), place.key == root.key else { return }
         let file = Self.queueFile(root.key)
         Task {
@@ -445,6 +445,14 @@ final class Player: NSObject, ObservableObject {
         cover = nil
         tags = Tags()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+    /// Back to how a new installation sounds.
+    func startAgain() {
+        clear()
+        stopSleep()
+        sound = Sound()
+        repeatMode = .off
+        noGap = true
     }
     private func start(at seconds: Double) {
         guard let track, let root else { return }

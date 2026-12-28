@@ -30,12 +30,6 @@ enum AccessIssue: LocalizedError {
     }
 }
 
-struct Source: Codable {
-    var key: String
-    var bookmark: Data
-    var name: String
-}
-
 /// Where the index and tags are kept. iOS may empty the caches folder when space is short, so they live
 /// in Application Support, left out of backups because they can be made again.
 enum Store {
@@ -50,12 +44,12 @@ enum Store {
         return url
     }()
     static let old = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-    /// Drops the index and tags of folders that are no longer the chosen one. Never touches music.
-    static func tidy(keeping key: String) {
+    /// Drops the index and tags of folders that are no longer remembered. Never touches music.
+    static func tidy(keeping keys: [String]) {
         let fm = FileManager.default
         for place in [folder, old] {
             for name in (try? fm.contentsOfDirectory(atPath: place.path)) ?? []
-            where (name.hasPrefix("Index-") || name.hasPrefix("AlbumTags-") || name.hasPrefix("Queue-")) && !name.contains(key) {
+            where (name.hasPrefix("Index-") || name.hasPrefix("AlbumTags-") || name.hasPrefix("Queue-")) && !keys.contains(where: { name.contains($0) }) {
                 try? fm.removeItem(at: place.appendingPathComponent(name))
             }
         }
@@ -363,6 +357,34 @@ final class Library: ObservableObject {
         guard let data = defaults.data(forKey: "folder") else { return nil }
         return try? JSONDecoder().decode(Source.self, from: data)
     }
+    /// Every folder that is remembered. Versions before 0.1.8 kept only the current one.
+    private var folders: [Source] {
+        let list = defaults.data(forKey: "folders").flatMap { try? JSONDecoder().decode([Source].self, from: $0) } ?? []
+        guard let source, !list.contains(where: { $0.key == source.key }) else { return list }
+        return [source] + list
+    }
+
+    /// Forgets everything Mizzle has saved and goes back to the welcome screen. The music itself is never touched.
+    func startAgain() {
+        stopScan()
+        cancelAlbums()
+        arranging = UUID()
+        root = nil
+        titles = nil
+        catalogue = Catalogue()
+        shelf = Shelf()
+        date = nil
+        favourites = []
+        lists = []
+        problem = nil
+        tagsSaved = false
+        needsBookmarkRefresh = false
+        useTitles = true
+        if let name = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: name) }
+        Store.tidy(keeping: [])
+        Task { await Artwork.shared.clear() }
+    }
+
     func start() {
         guard !began else { return }
         began = true
@@ -379,15 +401,20 @@ final class Library: ObservableObject {
     private func save(_ scope: MusicRoot) throws {
         let source = Source(key: scope.key, bookmark: try scope.bookmark(), name: scope.url.lastPathComponent)
         defaults.set(try JSONEncoder().encode(source), forKey: "folder")
-        Store.tidy(keeping: scope.key)
+        let known = Source.adding(source, to: folders)
+        defaults.set(try JSONEncoder().encode(known), forKey: "folders")
+        Store.tidy(keeping: known.map(\.key))
     }
     func choose(_ url: URL) {
         do {
-            var stale = false
-            let old = source
-            let same = old.flatMap { try? URL(resolvingBookmarkData: $0.bookmark, options: [],
-                                    relativeTo: nil, bookmarkDataIsStale: &stale) }?.standardizedFileURL.path == url.standardizedFileURL.path
-            let key = same ? (old?.key ?? UUID().uuidString) : UUID().uuidString
+            let path = url.standardizedFileURL.path
+            let known = folders.first { old in
+                var stale = false
+                let place = try? URL(resolvingBookmarkData: old.bookmark, options: [],
+                                     relativeTo: nil, bookmarkDataIsStale: &stale)
+                return place?.standardizedFileURL.path == path
+            }
+            let key = known?.key ?? UUID().uuidString
             load(try MusicRoot(url, key: key), cached: false)
         } catch { problem = error.localizedDescription }
     }

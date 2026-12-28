@@ -126,11 +126,14 @@ struct Browser: View {
     @EnvironmentObject private var player: Player
     @State private var query = ""
     @State private var results: [Track] = []
+    @State private var albumResults: [Album] = []
+    @AppStorage("searchShowsSongs") private var showSongs = false
     @State private var searching = false
     @State private var mode = 0
     private struct SearchKey: Hashable {
         let text: String
         let grouped: Bool
+        let albums: Int
     }
     private var all: [Track] { library.catalogue.tracks }
     var body: some View {
@@ -141,6 +144,11 @@ struct Browser: View {
                     Text("Artists").tag(1)
                     Text("Newest").tag(2)
                     Text("Tracks").tag(3)
+                }.pickerStyle(.segmented).padding(.horizontal)
+            } else if !searching {
+                Picker("Results",selection:$showSongs) {
+                    Text("Albums · \(albumResults.count.formatted())").tag(false)
+                    Text("Songs · \(results.count.formatted())").tag(true)
                 }.pickerStyle(.segmented).padding(.horizontal)
             }
             if library.scanning { ScanStatus().padding(.horizontal) }
@@ -160,23 +168,28 @@ struct Browser: View {
             }
         }
         .searchable(text:$query,placement:.navigationBarDrawer(displayMode:.always),prompt:"Artist, album or filename")
-        .task(id: SearchKey(text: query, grouped: library.titles != nil)) {
-            guard !query.isEmpty else { results = []; searching = false; return }
+        .task(id: SearchKey(text: query, grouped: library.shelf.titled, albums: library.shelf.albums.count)) {
+            guard !query.isEmpty else { results = []; albumResults = []; searching = false; return }
             searching = true
-            let needle = query, catalog = library.catalogue, titles = library.titles
+            let needle = query, catalog = library.catalogue, titles = library.titles, shelf = library.shelf
             do { try await Task.sleep(nanoseconds:200_000_000) } catch { return }
-            let job = Task.detached(priority:.userInitiated) { catalog.matching(needle, titles: titles) }
-            let list = await withTaskCancellationHandler(operation:{ await job.value },onCancel:{ job.cancel() })
+            let job = Task.detached(priority:.userInitiated) { () -> ([Track], [Album]) in
+                let songs = catalog.matching(needle, titles: titles)
+                return (songs, shelf.albums(for: needle, songs: songs))
+            }
+            let (songs, albums) = await withTaskCancellationHandler(operation:{ await job.value },onCancel:{ job.cancel() })
             guard !Task.isCancelled else { return }
-            results = list
+            results = songs
+            albumResults = albums
             searching = false
         }
     }
     @ViewBuilder private var content: some View {
         if !query.isEmpty {
             if searching { ProgressView().frame(maxWidth:.infinity,maxHeight:.infinity) }
-            else if results.isEmpty { ContentUnavailableView.search(text:query) }
-            else { TrackList(songs:results) }
+            else if results.isEmpty && albumResults.isEmpty { ContentUnavailableView.search(text:query) }
+            else if showSongs { TrackList(songs:results) }
+            else { AlbumGrid(albums:albumResults).id("found") }
         } else if mode == 3 {
             TrackList(songs:all)
         } else if library.shelf.albums.isEmpty {

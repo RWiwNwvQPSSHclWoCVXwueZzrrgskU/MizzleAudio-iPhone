@@ -2,12 +2,12 @@
 
 A music player for your own files. It plays them right where they are on your iPhone, with no account, no ads and no tracking.
 
-Version 0.1.5, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
+Version 0.1.8, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
 
 ## What it does
 
 - Plays MP3, M4A, FLAC, WAV, AIFF, AAC, ALAC, CAF and M4B from any folder in the Files app. Your files are never moved or changed.
-- Browses by album, artist, newest or track, with an A to Z strip and search.
+- Browses by album, artist, newest or track, with an A to Z strip. Search shows the albums or the songs it finds.
 - Plays albums in track number order, disc by disc.
 - No gap between songs when the two files match.
 - A 24-band equaliser with 17 presets. It turns the level down to make room for boosts, so loud parts don't crackle.
@@ -34,6 +34,8 @@ An app installed with a free account runs for 7 days. Press Command-R again to r
 1. Tap **Choose music folder** and pick the folder that holds your albums.
 2. Leave Mizzle open while it reads the album tags. You can play music meanwhile. This happens once, then only new and changed songs are read.
 3. After adding music, use **Settings > Rescan music folder**.
+
+Mizzle remembers the playlists and favourites of the last eight folders you chose. **Settings > Start again** erases everything Mizzle has saved, but never your music.
 
 ## Good to know
 

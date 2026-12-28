@@ -15,6 +15,7 @@ struct Cover: View {
 
 struct MiniPlayer: View {
     var open: () -> Void
+    @EnvironmentObject private var look: Look
     @EnvironmentObject private var player: Player
     var body: some View {
         VStack(spacing:0) {
@@ -38,7 +39,13 @@ struct MiniPlayer: View {
                 Button { player.advance() } label: { Image(systemName:"forward.fill").font(.title2).frame(width:40,height:44) }
                     .accessibilityLabel("Next track")
             }.buttonStyle(.plain).padding(.horizontal,14).padding(.vertical,9)
-        }.background(.regularMaterial)
+        }
+        .background {
+            ZStack {
+                Color.black
+                look.accent.opacity(look.skin == .mizzle || look.skin == .black ? 0.1 : 0.17)
+            }.ignoresSafeArea()
+        }
     }
 }
 

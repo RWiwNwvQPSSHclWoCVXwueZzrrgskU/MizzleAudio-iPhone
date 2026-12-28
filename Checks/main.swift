@@ -124,6 +124,21 @@ let shelf = Shelf(albums: mixedIndex.albums, tags: mixedIndex.byPath)
 check(shelf.artists.count == 2 && shelf.artists[0].id == "haim" && shelf.artists[0].songs.count == 2 && shelf.artists[1].name == "Unknown artist", "Group artists whatever the capitals")
 check(shelf.newest.map(\.title) == ["One","Two"] && shelf.titled, "Newest first")
 
+func findAlbums(_ words: String) -> [String] {
+    let songs = Catalogue(sorted: mixed).matching(words, titles: mixedIndex)
+    return shelf.albums(for: words, songs: songs).map(\.title)
+}
+check(findAlbums("haim") == ["One"] && findAlbums("two") == ["Two"] && findAlbums("nothing").isEmpty, "Search finds albums by artist and title")
+check(findAlbums("1") == ["One","Two"] && findAlbums("P/One/2") == ["One"], "Search finds the album a song is on")
+
+// Remembered folders
+func folder(_ k: String, _ n: String = "") -> Source { Source(key: k, bookmark: Data(), name: n) }
+var known: [Source] = []
+for i in 0..<10 { known = Source.adding(folder("\(i)"), to: known) }
+check(known.map(\.key) == ["9","8","7","6","5","4","3","2"], "Remember the last eight folders")
+known = Source.adding(folder("5", "again"), to: known)
+check(known.count == 8 && known[0].name == "again" && known.filter { $0.key == "5" }.count == 1, "A folder chosen again isn't listed twice")
+
 // Queue
 let q = (1...5).map { track("Q/\($0).mp3") }
 var line = Lineup(q, start: q[1], shuffle: false)

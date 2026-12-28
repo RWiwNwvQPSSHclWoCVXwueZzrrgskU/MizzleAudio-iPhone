@@ -323,6 +323,21 @@ struct Shelf: Sendable {
         }
         artistLetters = Letter.stops(artists.map { ($0.name, $0.id) })
     }
+
+    /// Albums for a search: those named in it first, then those holding a song that was found.
+    func albums(for input: String, songs: [Track]) -> [Album] {
+        let terms = input.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if terms.isEmpty { return albums }
+        let found = Set(songs.map(\.path))
+        var named: [Album] = []
+        var holding: [Album] = []
+        for album in albums {
+            if Task.isCancelled { return [] }
+            if terms.allSatisfy({ album.title.localizedStandardContains($0) || album.artist.localizedStandardContains($0) }) { named.append(album) }
+            else if album.songs.contains(where: { found.contains($0.path) }) { holding.append(album) }
+        }
+        return named + holding
+    }
 }
 
 /// What is playing and what comes after it.
@@ -432,6 +447,17 @@ enum CoverTint {
             steps += 1
         }
         return c
+    }
+}
+
+/// The folders chosen before, newest first, so going back to one brings its playlists with it.
+struct Source: Codable, Equatable, Sendable {
+    var key: String
+    var bookmark: Data
+    var name: String
+    static let most = 8
+    static func adding(_ source: Source, to list: [Source]) -> [Source] {
+        Array(([source] + list.filter { $0.key != source.key }).prefix(most))
     }
 }
 
