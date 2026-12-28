@@ -1,0 +1,611 @@
+import SwiftUI
+import AVFoundation
+import MediaPlayer
+
+final class PlayClock: ObservableObject {
+    @Published var seconds: Double = 0
+}
+
+private enum AudioIssue: LocalizedError {
+    case unavailable, format, busy
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "Couldn’t open the track. Check folder access in Files and rescan."
+        case .busy: return "The sound is in use, perhaps by a call. Press play again when it has finished."
+        case .format: return "Choose a readable mono or stereo recording with a supported sample rate."
+        }
+    }
+}
+
+private func coordinatedFile(_ track: Track, _ root: MusicRoot) throws -> AVAudioFile {
+    var error: NSError?
+    var opened: Result<AVAudioFile, Error>?
+    NSFileCoordinator().coordinate(readingItemAt: root.file(track), options: .withoutChanges, error: &error) { url in
+        opened = Result { try AVAudioFile(forReading: url) }
+    }
+    if let error { throw error }
+    guard let opened else { throw AudioIssue.unavailable }
+    let file = try opened.get()
+    let format = file.processingFormat
+    guard file.length > 0, (1...2).contains(format.channelCount), format.sampleRate.isFinite,
+          format.sampleRate >= 8000, format.sampleRate <= 384000 else { throw AudioIssue.format }
+    return file
+}
+
+// A single graph for the current track. Keep both EQ units under the per-unit band limit.
+private final class Graph {
+    let engine = AVAudioEngine()
+    let source = AVAudioPlayerNode()
+    let low = AVAudioUnitEQ(numberOfBands: 12)
+    let high = AVAudioUnitEQ(numberOfBands: 12)
+    // Kept while they are scheduled. The next file joins the same player, so there is no gap.
+    private var files: [AVAudioFile] = []
+    private var startFrame: Int64
+    // Where the current song begins on the player's own timeline.
+    private var origin: Int64
+    private var scheduled: Int64 = 0
+    private let format: AVAudioFormat
+    private let fader: Fader
+    var rate: Double { format.sampleRate }
+    init(_ file: AVAudioFile, seconds: Double, sound: Sound) throws {
+        let format = file.processingFormat
+        self.format = format
+        files = [file]
+        let first = min(file.length-1, Int64(max(0,seconds) * format.sampleRate))
+        startFrame = first
+        origin = -first
+        let bands = low.bands + high.bands
+        fader = Fader { [engine, low] now in
+            engine.mainMixerNode.outputVolume = now.level * now.dim
+            low.globalGain = now.preamp
+            for (i, band) in bands.enumerated() {
+                band.gain = now.gains[i]
+                // A band at 0 dB changes nothing, so it can be switched in and out silently.
+                band.bypass = now.gains[i] == 0
+            }
+        }
+        engine.attach(source)
+        engine.attach(low)
+        engine.attach(high)
+        engine.connect(source, to: low, format: format)
+        engine.connect(low, to: high, format: format)
+        engine.connect(high, to: engine.mainMixerNode, format: format)
+        for (i,band) in bands.enumerated() {
+            band.filterType = i == 0 ? .lowShelf : (i == 23 ? .highShelf : .parametric)
+            band.frequency = min(Sound.frequencies[i],Float(rate)*0.45)
+            band.bandwidth = 0.5
+        }
+        apply(sound, atOnce: true)
+        engine.prepare()
+        try engine.start()
+    }
+    /// Slides to the new settings instead of jumping, which is what crackles.
+    func apply(_ sound: Sound, atOnce: Bool = false) {
+        let gains = (0..<24).map { i -> Float in
+            sound.enabled && Sound.frequencies[i] <= Float(rate)*0.45 ? Float(sound.gains[i]) : 0
+        }
+        fader.tone(gains, preamp: sound.enabled ? sound.preamp : 0, atOnce: atOnce)
+    }
+    func begin(ended: @escaping @MainActor () -> Void) {
+        schedule(files[0], from: startFrame, ended: ended)
+        source.play()
+        // From the top a song keeps its first beat. Partway through it needs a softer start.
+        fader.rise(over: startFrame == 0 ? 0.01 : 0.12)
+    }
+    /// Whether this player can go straight on to another file without restarting the sound hardware.
+    func suits(_ file: AVAudioFile) -> Bool { file.processingFormat == format && engine.isRunning }
+    func reload(_ file: AVAudioFile, seconds: Double, sound: Sound) {
+        source.stop()
+        files = [file]
+        startFrame = min(file.length-1, Int64(max(0,seconds) * rate))
+        origin = -startFrame
+        scheduled = 0
+        fader.dim(1)
+        apply(sound, atOnce: true)
+    }
+    func hush() { fader.hush() }
+    func quiet() async {
+        await withCheckedContinuation { waiting in fader.hush { waiting.resume() } }
+    }
+    /// Fades out, then stops.
+    func close(then done: (@MainActor () -> Void)? = nil) {
+        fader.hush {
+            DispatchQueue.main.async {
+                self.stop()
+                done?()
+            }
+        }
+    }
+    private func schedule(_ file: AVAudioFile, from first: Int64, ended: @escaping @MainActor () -> Void) {
+        var from = first
+        // scheduleSegment accepts a 32-bit frame count. A long DJ set may need multiple calls.
+        while from < file.length {
+            let count = AVAudioFrameCount(min(Int64(UInt32.max),file.length-from))
+            let last = from + Int64(count) == file.length
+            source.scheduleSegment(file, startingFrame: from, frameCount: count, at: nil,
+                                   completionCallbackType: .dataPlayedBack) { _ in
+                if last { DispatchQueue.main.async { ended() } }
+            }
+            from += Int64(count)
+        }
+        scheduled += file.length - first
+    }
+    /// Lines the next song up straight after this one. Only files of the same kind can share a player.
+    func follow(with next: AVAudioFile, ended: @escaping @MainActor () -> Void) -> Bool {
+        guard files.count == 1, next.processingFormat == format else { return false }
+        files.append(next)
+        schedule(next, from: 0, ended: ended)
+        return true
+    }
+    /// The first song has been heard to its end, and the one lined up is already playing.
+    func moveOn() {
+        guard files.count == 2 else { return }
+        origin = scheduled - files[1].length
+        files.removeFirst()
+    }
+    func volume(_ value: Float) { fader.dim(value) }
+    func time() -> Double? {
+        guard let nodeTime = source.lastRenderTime, let t = source.playerTime(forNodeTime: nodeTime) else { return nil }
+        return max(0, Double(t.sampleTime) / t.sampleRate - Double(origin) / rate)
+    }
+    private func stop() { source.stop(); engine.stop() }
+}
+
+@MainActor
+final class Player: NSObject, ObservableObject {
+    @Published private(set) var track: Track?
+    @Published private(set) var lineup = Lineup()
+    var queue: [Track] { lineup.queue }
+    var index: Int { lineup.index }
+    var shuffled: Bool { lineup.shuffled }
+    @Published private(set) var playing = false {
+        didSet { Quiet.shared.needed = playing || loading }
+    }
+    @Published private(set) var loading = false {
+        didSet { Quiet.shared.needed = playing || loading }
+    }
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var cover: UIImage?
+    @Published private(set) var tags = Tags()
+    @Published private(set) var format = ""
+    @Published var error: String?
+    @Published var repeatMode = RepeatMode(rawValue: UserDefaults.standard.string(forKey: "repeat") ?? "") ?? .off {
+        didSet { UserDefaults.standard.set(repeatMode.rawValue, forKey: "repeat"); recheck() }
+    }
+    /// Joins songs with no gap where the two files allow it.
+    @Published var noGap = (UserDefaults.standard.object(forKey: "noGap") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(noGap, forKey: "noGap"); recheck() }
+    }
+    @Published private(set) var sleepAt: Date?
+    @Published private(set) var sleepAfterSong = false
+    @Published var sound = Sound() {
+        didSet {
+            graph?.apply(sound)
+            UserDefaults.standard.set(try? JSONEncoder().encode(sound), forKey: "tone")
+        }
+    }
+    let clock = PlayClock()
+    private var root: MusicRoot?
+    private var stamp = Date()
+    private var graph: Graph?
+    // Faded out between songs, ready to be used again.
+    private var resting: Graph?
+    private var generation = 0
+    private var metadata: Task<Void,Never>?
+    private var opening: Task<Void,Never>?
+    private var timer: Timer?
+    private struct Staged {
+        let track: Track
+        let duration: Double
+        let format: String
+    }
+    private var staged: Staged?
+    private var staging: Task<Void,Never>?
+    private var stageFailed = false
+    private var placeSaved = Date.distantPast
+    // Queue files are written one after another, in order.
+    private static let writer = DispatchQueue(label: "mizzle.queue", qos: .utility)
+    private var interrupted = false
+    private var resumeOnReturn = false
+    private let session = AVAudioSession.sharedInstance()
+    var title: String { tags.title ?? track?.title ?? "" }
+    var artist: String { tags.artist ?? track?.artist ?? "" }
+    var album: String { tags.album ?? track?.album ?? "" }
+
+    override init() {
+        super.init()
+        if let data = UserDefaults.standard.data(forKey: "tone"),
+           let saved = try? JSONDecoder().decode(Sound.self, from: data), saved.valid { sound = saved }
+        configureCommands()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(interruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        center.addObserver(self, selector: #selector(routeChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(resetAudio(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+    }
+
+    func play(_ songs: [Track], start: Track? = nil, root: MusicRoot?, stamp: Date?, shuffle: Bool = false) {
+        guard let root, !songs.isEmpty else { return }
+        self.root = root
+        self.stamp = stamp ?? Date()
+        lineup = Lineup(songs, start: start, shuffle: shuffle)
+        saveQueue()
+        select(lineup.index)
+    }
+    func shuffleQueue() {
+        guard track != nil else { return }
+        lineup.toggleShuffle()
+        queueChanged()
+    }
+    func playNext(_ songs: [Track], root: MusicRoot?, stamp: Date?) {
+        guard track != nil else { play(songs, root: root, stamp: stamp); return }
+        lineup.playNext(songs)
+        queueChanged()
+    }
+    func addToEnd(_ songs: [Track], root: MusicRoot?, stamp: Date?) {
+        guard track != nil else { play(songs, root: root, stamp: stamp); return }
+        lineup.append(songs)
+        queueChanged()
+    }
+    func remove(at position: Int) {
+        lineup.remove(at: position)
+        queueChanged()
+    }
+    private func queueChanged() {
+        saveQueue()
+        savePlace()
+        recheck()
+    }
+
+    func select(_ position: Int) {
+        guard root != nil, queue.indices.contains(position) else { return }
+        show(position)
+        start(at: 0)
+    }
+    /// Puts a song on screen without playing it.
+    private func show(_ position: Int) {
+        guard let root, queue.indices.contains(position) else { return }
+        let current = queue[position]
+        error = nil
+        lineup.index = position
+        // Songs from one folder nearly always share a cover, so leave it up instead of flashing.
+        if track?.folder != current.folder { cover = nil }
+        track = current
+        tags = Tags()
+        duration = 0
+        clock.seconds = 0
+        format = current.format
+        metadata?.cancel()
+        metadata = Task { [weak self, stamp] in
+            let tags = await Artwork.shared.tags(current, root: root)
+            guard let self, !Task.isCancelled else { return }
+            self.tags = tags
+            self.publish()
+            let image = await Artwork.shared.load([current], root: root, stamp: stamp, large: true)
+            guard !Task.isCancelled else { return }
+            self.cover = image
+            self.publish()
+        }
+    }
+
+    // MARK: Picking up where you left off
+
+    private static func queueFile(_ key: String) -> URL {
+        Store.folder.appendingPathComponent("Queue-" + key + ".plist")
+    }
+    private func saveQueue() {
+        guard let root else { return }
+        let lineup = self.lineup, file = Self.queueFile(root.key)
+        Self.writer.async {
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            if let bytes = try? encoder.encode(lineup.saved) { try? bytes.write(to: file, options: .atomic) }
+        }
+    }
+    func savePlace() {
+        guard let root, let track else { return }
+        placeSaved = Date()
+        let place = Lineup.Place(key: root.key, path: track.path, index: index, seconds: clock.seconds, duration: duration)
+        UserDefaults.standard.set(try? JSONEncoder().encode(place), forKey: "place")
+    }
+    /// Shows the last song, ready to go on from the same spot. It never starts by itself.
+    func restore(_ songs: [String: Track], root: MusicRoot?, stamp: Date?) {
+        guard let root, track == nil, let data = UserDefaults.standard.data(forKey: "place"),
+              let place = try? JSONDecoder().decode(Lineup.Place.self, from: data), place.key == root.key else { return }
+        let file = Self.queueFile(root.key)
+        Task {
+            let found = await Task.detached(priority: .userInitiated) { () -> Lineup? in
+                guard let bytes = try? Data(contentsOf: file),
+                      let saved = try? PropertyListDecoder().decode(Lineup.Saved.self, from: bytes) else { return nil }
+                return Lineup(saved, place: place, songs: songs)
+            }.value
+            // Whatever was tapped in the meantime wins.
+            guard let found, track == nil else { return }
+            self.root = root
+            self.stamp = stamp ?? Date()
+            lineup = found
+            show(found.index)
+            if place.duration.isFinite, place.seconds.isFinite, place.duration > 0 {
+                duration = place.duration
+                clock.seconds = min(max(0, place.seconds), place.duration)
+            }
+        }
+    }
+
+    // MARK: No gap between songs
+
+    /// The song that should follow without a gap, if any.
+    private var upcoming: Track? {
+        guard noGap, !sleepAfterSong,
+              let next = repeatMode.index(after: index, count: queue.count, natural: true) else { return nil }
+        return queue[next]
+    }
+    /// The song lined up may no longer be the right one after a change to the queue.
+    private func recheck() {
+        stageFailed = false
+        if let staged {
+            // It can't be taken back out of the player, so carry on from this spot without it.
+            if staged.track.id != upcoming?.id, playing { start(at: graph?.time() ?? clock.seconds) }
+        } else {
+            staging?.cancel()
+            staging = nil
+        }
+    }
+    private func stage() {
+        guard staged == nil, staging == nil, !stageFailed, let next = upcoming, let root else { return }
+        let ticket = generation
+        staging = Task { [weak self] in
+            let file = try? await Task.detached(priority: .userInitiated) { try coordinatedFile(next, root) }.value
+            guard let self, !Task.isCancelled, self.generation == ticket, self.playing else { return }
+            self.staging = nil
+            // Too late to join cleanly, or a file of another kind: the usual change of song takes over.
+            guard let file, let graph = self.graph, let now = graph.time(), self.duration - now > 1,
+                  graph.follow(with: file, ended: { [weak self] in self?.finished(ticket) }) else {
+                self.stageFailed = true
+                return
+            }
+            self.staged = Staged(track: next, duration: Double(file.length) / file.processingFormat.sampleRate,
+                                 format: Self.describe(next, file))
+        }
+    }
+    private static func describe(_ track: Track, _ file: AVAudioFile) -> String {
+        "\(track.format)   •   \(String(format: "%g", file.processingFormat.sampleRate / 1000)) kHz"
+    }
+    private func finished(_ ticket: Int) {
+        guard generation == ticket, playing else { return }
+        if let staged, let next = repeatMode.index(after: index, count: queue.count, natural: true) {
+            self.staged = nil
+            stageFailed = false
+            graph?.moveOn()
+            show(next)
+            duration = staged.duration
+            format = staged.format
+            savePlace()
+            publish()
+            return
+        }
+        if sleepAfterSong {
+            // Stop here, with the next song ready for tomorrow.
+            sleepAfterSong = false
+            let next = repeatMode.index(after: index, count: queue.count, natural: true)
+            pause()
+            show(next ?? index)
+            savePlace()
+            return
+        }
+        advance(natural: true)
+    }
+
+    // MARK: Sleep timer
+
+    func sleep(minutes: Int) {
+        sleepAfterSong = false
+        sleepAt = Date().addingTimeInterval(Double(minutes) * 60)
+        graph?.volume(1)
+        recheck()
+    }
+    func sleepAtEnd() {
+        sleepAt = nil
+        sleepAfterSong = true
+        graph?.volume(1)
+        recheck()
+    }
+    func stopSleep() {
+        guard sleepAt != nil || sleepAfterSong else { return }
+        sleepAt = nil
+        sleepAfterSong = false
+        graph?.volume(1)
+        recheck()
+    }
+
+    /// `resting` keeps the player running silently for the song about to start.
+    private func invalidate(resting keep: Bool = false, then done: (@MainActor () -> Void)? = nil) {
+        generation &+= 1
+        opening?.cancel()
+        opening = nil
+        staging?.cancel()
+        staging = nil
+        staged = nil
+        stageFailed = false
+        timer?.invalidate()
+        timer = nil
+        if let graph { resting?.close(); resting = graph }
+        graph = nil
+        playing = false
+        loading = false
+        if keep { resting?.hush() }
+        else if let old = resting { resting = nil; old.close(then: done) }
+        else { done?() }
+    }
+    func clear() {
+        pause()
+        metadata?.cancel()
+        lineup = Lineup()
+        root = nil
+        track = nil
+        cover = nil
+        tags = Tags()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+    private func start(at seconds: Double) {
+        guard let track, let root else { return }
+        // iOS doesn't always say when an interruption has ended. Asking to play is reason enough to try again.
+        interrupted = false
+        resumeOnReturn = false
+        // A timer that ran out while paused is done with.
+        if let sleepAt, sleepAt <= Date() { self.sleepAt = nil }
+        invalidate(resting: true)
+        error = nil
+        let ticket = generation
+        loading = true
+        clock.seconds = seconds
+        opening = Task { [weak self] in
+            do {
+                let file = try await Task.detached(priority: .userInitiated) {
+                    try coordinatedFile(track,root)
+                }.value
+                guard let self, !Task.isCancelled, self.generation == ticket else { return }
+                if let old = self.resting {
+                    await old.quiet()
+                    guard !Task.isCancelled, self.generation == ticket else { return }
+                }
+                let reuse = self.resting?.suits(file) == true
+                if !reuse { self.resting?.close(); self.resting = nil }
+                if !reuse { do {
+                    try self.session.setCategory(.playback, mode: .default)
+                    // More sound prepared ahead, so a busy moment on the phone isn't heard.
+                    try? self.session.setPreferredIOBufferDuration(0.04)
+                    try self.session.setActive(true)
+                } catch { throw AudioIssue.busy } }
+                let rate = file.processingFormat.sampleRate
+                self.duration = Double(file.length) / rate
+                self.format = Self.describe(track, file)
+                let graph: Graph
+                if reuse, let old = self.resting {
+                    old.reload(file, seconds: min(seconds,self.duration), sound: self.sound)
+                    graph = old
+                    self.resting = nil
+                } else { graph = try Graph(file, seconds: min(seconds,self.duration), sound: self.sound) }
+                self.graph = graph
+                graph.begin { [weak self] in self?.finished(ticket) }
+                self.loading = false
+                self.playing = true
+                self.savePlace()
+                self.publish()
+                self.timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.updateClock() }
+                }
+            } catch {
+                guard let self, self.generation == ticket, !Task.isCancelled else { return }
+                self.invalidate(then: { [weak self] in self?.letGo() })
+                self.error = "\(track.title)\n\(error.localizedDescription)"
+                self.publish()
+            }
+        }
+    }
+    private func updateClock() {
+        guard let graph, playing else { return }
+        if !graph.engine.isRunning {
+            pause()
+            return
+        }
+        if let seconds = graph.time(), seconds.isFinite { clock.seconds = min(seconds,duration) }
+        if duration - clock.seconds < 20 { stage() }
+        if Date().timeIntervalSince(placeSaved) > 10 { savePlace() }
+        if let sleepAt {
+            let left = sleepAt.timeIntervalSinceNow
+            if left <= 0 { self.sleepAt = nil; pause() }
+            else if left < 12 { graph.volume(Float(left / 12)) }
+        }
+    }
+    func toggle() { if playing || loading { pause() } else { resume() } }
+    func resume() {
+        guard !playing, !loading, track != nil else { return }
+        start(at: clock.seconds >= duration ? 0 : clock.seconds)
+    }
+    func pause() {
+        resumeOnReturn = false
+        if let t = graph?.time(), t.isFinite { clock.seconds = min(duration,t) }
+        invalidate(then: { [weak self] in self?.letGo() })
+        savePlace()
+        publish()
+    }
+    /// Hands the sound back to other apps, once the fade is over and only if nothing has started since.
+    private func letGo() {
+        guard !playing, !loading, !interrupted else { return }
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    func seek(_ seconds: Double) {
+        guard duration > 0, seconds.isFinite else { return }
+        let target = min(max(0,seconds),max(0,duration-0.05))
+        if playing || loading { start(at: target) } else { clock.seconds = target; savePlace(); publish() }
+    }
+    func previous() {
+        if clock.seconds > 4 || index == 0 { seek(0) }
+        else { select(index-1) }
+    }
+    func advance(natural: Bool = false) {
+        if let next = repeatMode.index(after:index,count:queue.count,natural:natural) {
+            select(next)
+        } else if natural {
+            pause()
+            clock.seconds = 0
+            publish()
+        }
+    }
+    private func publish() {
+        guard track != nil else { return }
+        var info: [String:Any] = [MPMediaItemPropertyTitle:title, MPMediaItemPropertyArtist:artist,
+            MPMediaItemPropertyAlbumTitle:album, MPMediaItemPropertyPlaybackDuration:duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime:clock.seconds,
+            MPNowPlayingInfoPropertyPlaybackRate:playing ? 1.0 : 0.0]
+        if let cover { info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize:cover.size) { _ in cover } }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+    private func configureCommands() {
+        let c = MPRemoteCommandCenter.shared()
+        func bind(_ cmd: MPRemoteCommand, _ action: @escaping @MainActor (Player) -> Void) {
+            cmd.isEnabled = true
+            cmd.addTarget { [weak self] _ in
+                Task { @MainActor in if let self { action(self) } }
+                return .success
+            }
+        }
+        bind(c.playCommand) { $0.resume() }
+        bind(c.pauseCommand) { $0.pause() }
+        bind(c.togglePlayPauseCommand) { $0.toggle() }
+        bind(c.nextTrackCommand) { $0.advance() }
+        bind(c.previousTrackCommand) { $0.previous() }
+        c.changePlaybackPositionCommand.isEnabled = true
+        c.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let seek = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let position = seek.positionTime
+            Task { @MainActor in self?.seek(position) }
+            return .success
+        }
+    }
+    @objc private nonisolated func interruption(_ note: Notification) {
+        guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+        let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        Task { @MainActor [self] in
+            if type == AVAudioSession.InterruptionType.began.rawValue {
+                let wasPlaying = playing || loading
+                interrupted = true
+                pause()
+                resumeOnReturn = wasPlaying
+            } else {
+                interrupted = false
+                if resumeOnReturn && AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) { resume() }
+                resumeOnReturn = false
+            }
+        }
+    }
+    @objc private nonisolated func routeChange(_ note: Notification) {
+        let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+        if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+            Task { @MainActor in self.pause() }
+        }
+    }
+    @objc private nonisolated func resetAudio(_ note: Notification) {
+        Task { @MainActor in self.interrupted = false; self.pause() }
+    }
+}

@@ -1,0 +1,232 @@
+import Foundation
+
+func check(_ value: Bool, _ message: String) {
+    if !value { fatalError(message) }
+    print("PASS  \(message)")
+}
+func track(_ name: String) -> Track { Track(path:name,bytes:128,modified:1) }
+check(Track.safe("Artist/^Album/01 #1.mp3"),"Keep punctuation in music paths")
+check(!["../one","/song","a/./x","a/../x","x//y",""].contains(where: Track.safe),"Reject invalid relative paths")
+let songs = [track("First/Live/10.flac"),track("First/Live/2.flac"),track("Other/Live/1.m4a"),track("lone.mp3")]
+let library = Catalogue(sorted:songs.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending })
+check(library.albums.count == 3,"Same album names in separate folders stay separate")
+check(library.matching("first LIVE").map(\.title) == ["2","10"],"Match all terms and preserve natural order")
+check(songs[1].artist == "First" && songs[1].album == "Live" && songs[1].format == "FLAC","Read folder labels")
+check(songs[3].album == "Loose tracks","Root-level track")
+check(RepeatMode.off.index(after:2,count:3,natural:true) == nil,"End of queue")
+check(RepeatMode.one.index(after:1,count:3,natural:true) == 1,"Repeat one")
+check(RepeatMode.one.index(after:1,count:3,natural:false) == 2,"Next overrides repeat one")
+check(RepeatMode.all.index(after:2,count:3,natural:true) == 0,"Wrap queue")
+check(RepeatMode.all.index(after:0,count:0,natural:true) == nil,"Empty queue")
+let bands = Sound.frequencies
+check(bands.count == 24 && bands.first == 32 && bands.last == 16000 && bands == bands.sorted() && Set(bands).count == 24,"24 unique frequency centres")
+var tone = Sound()
+tone.gains[4] = 8
+tone.trim = -2
+check(tone.preamp == -10,"Automatic preamp")
+tone.gains.removeLast()
+check(!tone.valid,"Reject incomplete EQ data")
+// Match the Mac album grid, including mixed folders, compilations and blank tags.
+let sample = [track("First/Live/01.mp3"), track("First/Live/02.mp3"),
+              track("Second/Live/03.flac"), track("Third/Set/04.m4a"),
+              track("Fourth/Set/05.mp3"), track("Fifth/Retry/06.mp3")]
+let folderIndex = Catalogue(sorted: sample)
+let cache = [
+    sample[0].revision: AlbumTag(title: "Night", artist: "Alpha"),
+    sample[1].revision: AlbumTag(title: "Morning", artist: "Alpha"),
+    sample[2].revision: AlbumTag(title: "Night", artist: "Beta"),
+    sample[3].revision: AlbumTag(title: "", artist: ""),
+    sample[4].revision: AlbumTag(title: "", artist: "")
+]
+let titleData = try PropertyListEncoder().encode(cache)
+let reloaded = try PropertyListDecoder().decode([String: AlbumTag].self, from: titleData)
+let tagged = TitleIndex(tracks: sample, cache: reloaded)
+check(tagged.albums.count == 4 && folderIndex.albums.count == 5, "Title and folder views are independent")
+let night = tagged.albums.first { $0.title == "Night" }
+check(night?.songs == [sample[0], sample[2]] && night?.artist == "Various artists", "Merge titles across artists and paths")
+check(night?.preferEmbedded == true, "Prefer embedded artwork for a folder with multiple titles")
+check(tagged.albums.contains { $0.title == "Morning" && $0.songs == [sample[1]] }, "Split two album tags in one folder")
+check(tagged.missingTitle == 2 && tagged.albums.contains { $0.title == "Unknown album" && $0.songs.count == 2 }, "One unknown group for untagged music")
+check(tagged.unreadable == 1 && tagged.albums.contains { $0.title == "Retry" }, "Failed reads remain visible for retry")
+let allTagged = tagged.albums.flatMap { $0.songs }
+check(allTagged.count == sample.count && Set(allTagged) == Set(sample), "Every track appears exactly once")
+check(folderIndex.matching("beta night 03", titles: tagged) == [sample[2]], "Search artist, album and file together")
+let changed = Track(path: sample[0].path, bytes: 128, modified: 2)
+check(TitleIndex(tracks: [changed], cache: reloaded).unreadable == 1, "Reject stale cached tags")
+
+// Track order
+func ordered(_ rows: [(String, Int?, Int?)]) -> [String] {
+    let songs = rows.map { track($0.0) }
+    var tags: [String: AlbumTag] = [:]
+    for row in rows { tags[row.0] = AlbumTag(title: "A", artist: "", number: row.1, disc: row.2) }
+    return AlbumOrder.sorted(songs, tags: tags).map(\.path)
+}
+check(ordered([("X/a.mp3",3,nil),("X/b.mp3",1,nil),("X/c.mp3",10,nil),("X/d.mp3",2,nil)]) == ["X/b.mp3","X/d.mp3","X/a.mp3","X/c.mp3"], "Order by track number")
+check(ordered([("X/a.mp3",nil,nil),("X/z.mp3",1,nil)]) == ["X/z.mp3","X/a.mp3"], "Songs with no number come last")
+check(ordered([("X/10 a.mp3",nil,nil),("X/2 b.mp3",nil,nil)]) == ["X/2 b.mp3","X/10 a.mp3"], "Fall back to file name order")
+check(ordered([("X/CD 2/a.mp3",1,nil),("X/CD 1/b.mp3",2,nil),("X/CD 1/c.mp3",1,nil)]) == ["X/CD 1/c.mp3","X/CD 1/b.mp3","X/CD 2/a.mp3"], "Disc folders in order")
+check(ordered([("X/a.mp3",1,2),("X/b.mp3",2,1),("X/c.mp3",1,1)]) == ["X/c.mp3","X/b.mp3","X/a.mp3"], "Disc tags in one folder")
+check(ordered([("P/a.mp3",3,nil),("Q/b.mp3",1,nil),("R/c.mp3",2,nil)]) == ["Q/b.mp3","R/c.mp3","P/a.mp3"], "One album gathered from several folders")
+check(ordered([("P/Hits/b.mp3",1,nil),("Q/Hits/a.mp3",1,nil),("P/Hits/a.mp3",2,nil),("Q/Hits/c.mp3",2,nil)]) == ["P/Hits/b.mp3","P/Hits/a.mp3","Q/Hits/a.mp3","Q/Hits/c.mp3"], "Different albums with one title stay apart")
+check(TagNumber.value("07/14") == 7 && TagNumber.value("0") == nil && TagNumber.value("A1") == nil, "Read track numbers written as text")
+check(TagNumber.value(Data([0,0,1,4,0,20,0,0])) == 260 && TagNumber.value(Data([0,0,0,0])) == nil && TagNumber.value(Data([1])) == nil, "Read track numbers written as bytes")
+check(TagNumber.kind("id3/TRCK") == .track && TagNumber.kind("itsk/trkn") == .track && TagNumber.kind("vorb/TRACKNUMBER") == .track && TagNumber.kind("id3/TPOS") == .disc && TagNumber.kind("itsk/disk") == .disc && TagNumber.kind("id3/TIT2") == nil, "Recognise track and disc tags")
+let old = try PropertyListEncoder().encode(["x": ["title": "T", "artist": "A"]])
+check(try PropertyListDecoder().decode([String: AlbumTag].self, from: old)["x"]?.number == nil, "Older saved tags still open")
+
+let fractional = (0..<500).map { Track(path: "a/\($0)", bytes: 9, modified: 1_798_000_000 + Double($0) / 7) }
+func decoded0() -> [Track] {
+    guard let d = try? PropertyListEncoder().encode(fractional) else { return [] }
+    return (try? PropertyListDecoder().decode([Track].self, from: d)) ?? [track("bad")]
+}
+// Saved tags
+var store = SavedTags()
+check(store.pending(sample, retry: false, refresh: false) == sample && !store.ready(for: sample), "Read everything the first time")
+for song in sample.dropLast() { store.record(song.revision, AlbumTag(title: "T", artist: "A", number: 4)) }
+store.record(sample[5].revision, nil)
+store = try PropertyListDecoder().decode(SavedTags.self, from: PropertyListEncoder().encode(store)).kept(for: sample)
+check(store.pending(sample, retry: false, refresh: false).isEmpty && store.ready(for: sample), "Read nothing on the next launch")
+check(store.pending(sample, retry: true, refresh: false) == [sample[5]], "Rescan retries only failed songs")
+check(store.pending(sample, retry: false, refresh: true) == sample, "Refresh reads every song")
+let edited = [changed] + sample.dropFirst()
+check(store.kept(for: edited).pending(edited, retry: false, refresh: false) == [changed], "Read only a changed song")
+store.record(sample[0].revision, nil)
+check(store.tags[sample[0].revision]?.number == 4 && store.failed.count == 1, "A failed refresh keeps the old tag")
+let reopened = decoded0()
+check(reopened.allSatisfy { a in fractional.contains { $0.revision == a.revision } }, "Saved dates match exactly after reopening")
+
+let defaults = Sound()
+check(defaults.preset == .flat && !defaults.enabled && defaults.autoHeadroom && defaults.trim == 0 &&
+      defaults.gains == Array(repeating: 0.0, count: 24), "Reset returns to factory defaults")
+check(EQPreset.allCases.count == 17, "Mac presets plus Party and Techno")
+var custom = Sound()
+custom.autoHeadroom = false
+custom.trim = -2
+for option in EQPreset.allCases {
+    let applied = custom.applying(option)
+    let restored = try JSONDecoder().decode(Sound.self, from: JSONEncoder().encode(applied))
+    check(applied.valid && applied.enabled && applied.autoHeadroom && applied.trim == -2 &&
+          applied.gains.allSatisfy { ($0 * 2).rounded() == $0 * 2 } &&
+          applied == restored && restored.preset == option, "Apply and restore " + option.rawValue)
+}
+custom = defaults.applying(.party)
+custom.gains[0] = -10
+check(custom.preset == nil, "A hand-edited curve is Custom")
+check(custom.applying(.flat).enabled && custom.applying(.flat).gains == defaults.gains, "Flat keeps EQ enabled")
+// Artists, letters and newest
+check(ArtistName.main("Ja Rule feat. Ashanti") == "Ja Rule" && ArtistName.main("A (ft. B)") == "A" && ArtistName.main("Little Feat") == "Little Feat" && ArtistName.main("Daft Punk") == "Daft Punk" && ArtistName.main("Feat. X") == "Feat. X", "Leave guests out of artist names")
+check(Letter.of("Émilie") == "E" && Letter.of("(What's") == "#" && Letter.of("4 Hero") == "#" && Letter.of("") == "#" && Letter.of("zero") == "Z", "First letters")
+check(Letter.stops([("_a","1"),("9","2"),("Abba","3"),("Air","4"),("Blur","5"),("日本","6")]).map { $0.label + $0.target } == ["#1","A3","B5"], "A to Z stops")
+let mixed = [Track(path:"P/One/1.mp3",bytes:1,modified:5), Track(path:"P/One/2.mp3",bytes:1,modified:9), Track(path:"Q/Two/1.mp3",bytes:1,modified:7)]
+let mixedTags = [mixed[0].revision: AlbumTag(title:"One",artist:"Haim"), mixed[1].revision: AlbumTag(title:"One",artist:"HAIM feat. X"), mixed[2].revision: AlbumTag(title:"Two",artist:"")]
+let mixedIndex = TitleIndex(tracks: mixed, cache: mixedTags)
+let shelf = Shelf(albums: mixedIndex.albums, tags: mixedIndex.byPath)
+check(shelf.artists.count == 2 && shelf.artists[0].id == "haim" && shelf.artists[0].songs.count == 2 && shelf.artists[1].name == "Unknown artist", "Group artists whatever the capitals")
+check(shelf.newest.map(\.title) == ["One","Two"] && shelf.titled, "Newest first")
+
+// Queue
+let q = (1...5).map { track("Q/\($0).mp3") }
+var line = Lineup(q, start: q[1], shuffle: false)
+line.playNext([q[4]])
+check(line.queue.map(\.title) == ["1","2","5","3","4","5"] && line.current == q[1], "Play next goes straight after this song")
+line.append([q[0]])
+line.remove(at: 0); line.remove(at: 1); line.remove(at: 99)
+check(line.queue.count == 7, "Songs already played stay")
+line.remove(at: 2)
+check(line.queue.map(\.title) == ["1","2","3","4","5","1"] && line.original == line.queue, "Remove a coming song")
+let before = line.queue
+line.toggleShuffle()
+check(line.current == q[1] && line.index == 0 && line.queue.count == 6 && line.shuffled, "Shuffle keeps the song and every copy")
+line.playNext([q[3]])
+check(line.queue[1] == q[3], "Play next while shuffled")
+line.remove(at: 1)
+line.toggleShuffle()
+check(line.queue.count == before.count && line.current == q[1] && !line.shuffled, "Shuffle off keeps your place")
+let lookup = Dictionary(uniqueKeysWithValues: q.map { ($0.path, $0) })
+line = Lineup(q, start: q[3], shuffle: false)
+let kept = try PropertyListDecoder().decode(Lineup.Saved.self, from: PropertyListEncoder().encode(line.saved))
+var spot = Lineup.Place(key: "k", path: q[3].path, index: 3, seconds: 9, duration: 10)
+check(Lineup(kept, place: spot, songs: lookup)?.current == q[3], "Pick up at the same song")
+var fewer = lookup; fewer[q[0].path] = nil
+let back = Lineup(kept, place: spot, songs: fewer)
+check(back?.current == q[3] && back?.queue.count == 4 && back?.index == 2, "Pick up when an earlier song has gone")
+fewer[q[3].path] = nil
+check(Lineup(kept, place: spot, songs: fewer) == nil, "Start fresh when the song itself has gone")
+spot.index = 0
+check(Lineup(kept, place: spot, songs: lookup)?.index == 3, "Find the song when the saved position is out of step")
+line = Lineup(q, start: nil, shuffle: true)
+spot = Lineup.Place(key: "k", path: line.queue[2].path, index: 2, seconds: 0, duration: 0)
+let backShuffled = Lineup(line.saved, place: spot, songs: lookup)
+check(backShuffled?.queue == line.queue && backShuffled?.original == q && backShuffled?.shuffled == true, "Pick up a shuffled queue")
+
+// Headroom
+for option in EQPreset.allCases {
+    let s = Sound().applying(option), slider = max(0, option.gains.max() ?? 0)
+    print("      \(option.rawValue): highest slider \(slider), real peak \(s.peak)")
+    check(s.peak >= slider - 0.5 && s.peak <= slider * 2.5 + 0.5, "Room for \(option.rawValue)")
+}
+var cut = Sound(); cut.gains[3] = -12; cut.gains[0] = -6; cut.gains[23] = -6
+check(cut.peak == 0 && Sound().peak == 0, "Cuts need no headroom")
+var shelfTest = Sound(); shelfTest.gains[0] = 6
+check(abs(shelfTest.peak - 6) <= 0.5, "Bass shelf measured correctly")
+shelfTest = Sound(); shelfTest.gains[23] = 6
+check(abs(shelfTest.peak - 6) <= 0.5, "Treble shelf measured correctly")
+
+// Fades
+final class Log: @unchecked Sendable {
+    private let lock = NSLock(); private var all: [Fader.Levels] = []
+    func add(_ l: Fader.Levels) { lock.lock(); all.append(l); lock.unlock() }
+    func take() -> [Fader.Levels] { lock.lock(); defer { all = []; lock.unlock() }; return all }
+}
+let levels = Log()
+let fader = Fader { levels.add($0) }
+func jump(_ list: [Float]) -> Float { zip(list, list.dropFirst()).map { abs($0 - $1) }.max() ?? 0 }
+fader.tone([Float](repeating: 0, count: 24), preamp: 0, atOnce: true)
+fader.rise(over: 0.06)
+Thread.sleep(forTimeInterval: 0.3)
+var steps = levels.take()
+check(steps.last?.level == 1 && jump(steps.map(\.level)) < 0.1, "Fade in without a jump")
+var loud = [Float](repeating: 0, count: 24); loud[0] = 12; loud[5] = -12
+fader.tone(loud, preamp: -12, atOnce: false)
+Thread.sleep(forTimeInterval: 0.9)
+steps = levels.take()
+check(steps.last?.gains == loud && steps.last?.preamp == -12 && jump(steps.map { $0.gains[0] }) < 0.25 && jump(steps.map(\.preamp)) < 0.25, "Equaliser slides to a new preset")
+let hushed = DispatchSemaphore(value: 0)
+fader.hush { hushed.signal() }
+check(hushed.wait(timeout: .now() + 1) == .success, "Fade out finishes")
+steps = levels.take()
+check(steps.last?.level == 0 && jump(steps.map(\.level)) < 0.1, "Fade out without a jump")
+fader.hush { hushed.signal() }
+check(hushed.wait(timeout: .now() + 1) == .success, "Fading out twice still answers")
+fader.rise(over: 0.01)
+Thread.sleep(forTimeInterval: 0.1)
+fader.hush { hushed.signal() }
+fader.rise(over: 0.01)
+check(hushed.wait(timeout: .now() + 1) == .success, "Interrupted fade still answers")
+Thread.sleep(forTimeInterval: 0.2)
+_ = levels.take()
+Thread.sleep(forTimeInterval: 0.1)
+check(levels.take().isEmpty, "Rests when nothing is changing")
+
+// Cover colours
+func dots(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> [UInt8] { (0..<400).flatMap { _ in [r, g, b, 255] } }
+for (name, rgb) in [("navy",(10,10,90)),("red",(200,0,0)),("green",(60,120,40)),("brown",(80,50,20)),("purple",(60,0,90))] as [(String,(UInt8,UInt8,UInt8))] {
+    let c = CoverTint.pick(dots(rgb.0, rgb.1, rgb.2))
+    check(CoverTint.luminance(c) >= 0.2 && [c.r,c.g,c.b].allSatisfy { (0...1).contains($0) }, "Readable colour from a \(name) cover")
+}
+check(CoverTint.pick(dots(0,0,0)).r > 0.8 && CoverTint.pick([]).r > 0.8, "Soft white for a black cover")
+let mostlyGreen = dots(60,140,50) + Array(dots(200,30,30).prefix(160))
+let leaf = CoverTint.pick(mostlyGreen)
+check(leaf.g > leaf.r && leaf.g > leaf.b, "The main colour wins")
+
+let many = (0..<60000).map { track("Artist/Album \($0 / 15)/\($0).m4a") }
+let encoded = try PropertyListEncoder().encode(many)
+let decoded = try PropertyListDecoder().decode([Track].self,from:encoded)
+let big = Catalogue(sorted:decoded)
+check(big.byPath.count == 60000 && big.size == 7680000 && big.albums.count == 4000,"Round-trip 60,000 synthetic catalogue rows")
+let clockStart = Date()
+let bigShelf = Shelf(albums: big.albums, tags: nil)
+print("      60,000 songs arranged in \(String(format: "%.1f", Date().timeIntervalSince(clockStart))) s")
+check(bigShelf.albums.count == 4000, "Arrange a big library")
+check(big.matching("59999.m4a").count == 1, "Find final track")
+print("All core checks passed.")
