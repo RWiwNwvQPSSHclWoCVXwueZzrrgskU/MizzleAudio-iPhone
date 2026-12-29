@@ -2,12 +2,16 @@
 
 A music player for your own files. It plays them right where they are on your iPhone, with no account, no ads and no tracking.
 
-Version 0.6.0, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
+Version 0.6.6, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
 
 ## What it does
 
 - Plays MP3, M4A, FLAC, WAV, AIFF, AAC, ALAC, CAF and M4B from any folders in the Files app, several at once, USB drives included. Your files are never moved or changed.
 - Browses by album, artist, newest or track, as a list or two or three albums across, with an A to Z strip. Search shows the albums or the songs it finds.
+- Tap the artist or album in the player to go straight to it in your library.
+- Drag the songs in Up Next into any order, without changing your saved playlists.
+- Albums and playlists show their total playing time. Settings lists any files whose tags are missing or couldn't be read.
+- Track information shows the filename, location, codec, bitrate, bit depth, sample rate and size.
 - Plays albums in track number order, disc by disc.
 - No gap between songs when the two files match.
 - A 24-band equaliser with 17 presets. Slide, step by half a dB, or type the exact number. It turns the level down to make room for boosts, so loud parts don't crackle.
@@ -15,10 +19,10 @@ Version 0.6.0, for iOS 17 or later. Free and open source. There is a [Mac versio
 - Midnight, for late listening: deep bass and bright treble, with quiet parts brought up and loud parts held back. Your usual sound comes back when you switch it off.
 - On an open iPhone Duo, the library and player sit side by side and can swap sides. Or fill the screen with all your album covers, or with the one that's playing.
 - Six skins. Cover takes its colours from the album that is playing.
-- Playlists you can add to from the player or with a swipe, search and put in order, even while they're playing, favourites, play next, shuffle and repeat. Recently played and Most played fill themselves in, and Surprise me picks an album.
+- Playlists you can add to from the player or with a swipe, search and put in order, even while they're playing, favourites, play next, shuffle and repeat. Recently played and Most played fill themselves in, Surprise me picks an album, and Forgotten music picks one you've never played.
 - Crossfade between songs, except on albums playing in order.
 - A sleep timer that fades out, or stops after the current song.
-- Picks up where you left off, and remembers your place in every recording over 20 minutes.
+- Picks up where you left off, and remembers your place in every recording over 20 minutes. Continue listening shows the unfinished ones, with how much is left.
 - Works with the lock screen, headphone buttons, AirPlay and Bluetooth.
 
 ## Install it

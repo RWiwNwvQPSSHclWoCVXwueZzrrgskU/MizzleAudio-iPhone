@@ -124,6 +124,7 @@ struct PlayingView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var queueVisible = false
     @State private var adding: Adding?
+    @State private var inspecting: Track?
     var body: some View {
         GeometryReader { geo in
             if player.track == nil && place != .sheet { nothing }
@@ -160,6 +161,7 @@ struct PlayingView: View {
         }
         .tint(look.accent)
         .sheet(isPresented:$queueVisible) { QueueView() }
+        .sheet(item:$inspecting) { TrackInfo(track:$0) }
         .sheet(item:$adding) { PlaylistPicker(adding:$0) }
         .onChange(of:player.error) { _, error in if error != nil && place == .sheet { dismiss() } }
     }
@@ -204,11 +206,26 @@ struct PlayingView: View {
                 .accessibilityLabel(place == .full ? "Show the library" : "Fill the screen")
         }
     }
+    /// A name that opens its page in the Library. The song carries on.
+    private func name(_ text: String, _ font: Font, _ color: Color, _ hint: String, _ find: @escaping (Track) -> Stop?) -> some View {
+        Button {
+            guard let track = player.track, let stop = find(track) else { return }
+            if place == .sheet { dismiss() }
+            stage.open(stop)
+        } label: {
+            HStack(spacing:5) {
+                Text(text).lineLimit(1)
+                Image(systemName:"chevron.right").font(.caption2.bold()).opacity(0.6)
+            }.font(font).foregroundStyle(color).padding(.vertical,3).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityHint(hint)
+    }
     @ViewBuilder private var details: some View {
         VStack(spacing:5) {
             Text(player.title).font(.title2.bold()).lineLimit(2)
-            if !player.artist.isEmpty { Text(player.artist).font(.headline).foregroundStyle(look.accent) }
-            Text(player.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            if !player.artist.isEmpty {
+                name(player.artist,.headline,look.accent,"Show the artist") { library.shelf.artist(of:$0).map(Stop.artist) }
+            }
+            name(player.album,.subheadline,Color.secondary,"Show the album") { library.shelf.album(of:$0).map(Stop.album) }
             if let from = player.continued {
                 Button { player.fromStart() } label: {
                     Label("Carried on from \(Scrub.time(from)). Start again?",systemImage:"arrow.counterclockwise").font(.caption.weight(.semibold))
@@ -225,7 +242,12 @@ struct PlayingView: View {
         HStack {
             RoutePicker(accent:look.accent).frame(width:44,height:44)
             Spacer()
-            Text(player.format).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6)
+            Button { inspecting = player.track } label: {
+                HStack(spacing:5) {
+                    Text(player.format).font(.caption.monospaced()).lineLimit(1).minimumScaleFactor(0.6)
+                    Image(systemName:"info.circle").font(.caption)
+                }.foregroundStyle(.secondary).frame(height:44).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Track information")
             Spacer()
             Button { player.midnight.toggle() } label: {
                 Image(systemName:player.midnight ? "moon.stars.fill" : "moon.stars").font(.title2).frame(width:44,height:44)
@@ -266,7 +288,7 @@ struct PlayingView: View {
     }
     /// Red on every skin, so it's plain to see when it's on.
     private func onOff(_ symbol: String, _ on: Bool) -> some View {
-        let red = Color(red:1,green:0.27,blue:0.23)
+        let red = Look.pressed
         return Image(systemName:symbol).fontWeight(on ? .bold : .regular).frame(width:38,height:38)
             .foregroundStyle(on ? red : Color.secondary)
             .background(on ? red.opacity(0.2) : Color.clear,in:Circle())
@@ -299,29 +321,121 @@ struct PlayingView: View {
     }
 }
 
+/// Filename, place and quality of one song.
+struct TrackInfo: View {
+    let track: Track
+    @EnvironmentObject private var look: Look
+    @EnvironmentObject private var library: Library
+    @Environment(\.dismiss) private var dismiss
+    @State private var facts: TrackFacts?
+    @State private var trouble: String?
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("File") {
+                    row("Name",(track.path as NSString).lastPathComponent)
+                    row("Location",library.root?.location(track) ?? "")
+                    row("Size",ByteCountFormatter.string(fromByteCount:track.bytes,countStyle:.file))
+                }.listRowBackground(look.surface)
+                Section("Sound") {
+                    if let facts {
+                        row("Codec",facts.codec)
+                        row("Bitrate",facts.bitrate)
+                        row("Bit depth",facts.depth)
+                        row("Sample rate",facts.rate)
+                        row("Channels",facts.channels)
+                        row("Length",facts.length)
+                    }
+                    else if let trouble { Text(trouble).font(.callout).foregroundStyle(.secondary) }
+                    else { ProgressView().frame(maxWidth:.infinity) }
+                }.listRowBackground(look.surface)
+                if let tag = library.titles?.byPath[track.path] {
+                    Section("Tags") {
+                        if !tag.artist.isEmpty { row("Artist",tag.artist) }
+                        if !tag.title.isEmpty { row("Album",tag.title) }
+                        if let number = tag.number { row("Track",number.formatted()) }
+                    }.listRowBackground(look.surface)
+                }
+            }
+            .navigationTitle("Track information")
+            .navigationBarTitleDisplayMode(.inline)
+            .skinned()
+            .toolbar { ToolbarItem(placement:.topBarTrailing) { Button("Done") { dismiss() } } }
+        }
+        .tint(look.accent)
+        .task {
+            guard let root = library.root else { return }
+            do { facts = try await TrackFacts.read(track,root) }
+            catch { trouble = "This file couldn’t be read. Check that its drive is connected." }
+        }
+    }
+    private func row(_ name: String, _ value: String) -> some View {
+        VStack(alignment:.leading,spacing:3) {
+            Text(name).font(.caption).foregroundStyle(.secondary)
+            Text(value).textSelection(.enabled)
+        }
+    }
+}
+
 struct QueueView: View {
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var player: Player
     @Environment(\.dismiss) private var dismiss
+    @State private var moving = false
+    /// Shuffling a whole library lines up tens of thousands of songs. This many are plenty to look through.
+    private static let shown = 300
+    private struct Item: Identifiable {
+        let id: String
+        let place: Int
+        let song: Track
+    }
+    /// The same song can be lined up twice, so each needs a name of its own.
+    private var coming: [Item] {
+        var seen: [String: Int] = [:]
+        let start = player.index + 1
+        return player.queue.dropFirst(start).prefix(Self.shown).enumerated().map { place, song in
+            let count = seen[song.path, default: 0]
+            seen[song.path] = count + 1
+            return Item(id:"\(count)|\(song.path)",place:start + place,song:song)
+        }
+    }
     var body: some View {
+        let coming = self.coming
+        let more = player.queue.count - player.index - 1 - coming.count
         NavigationStack {
             List {
-                ForEach(Array(player.queue.indices.dropFirst(player.index)),id:\.self) { index in
-                    let item = player.queue[index]
-                    Button {
-                        player.select(index)
-                        dismiss()
-                    } label: {
-                        Label(item.title,systemImage:index == player.index ? "waveform" : "music.note")
-                            .foregroundStyle(index == player.index ? look.accent : Color.primary)
-                    }
-                    .listRowBackground(Color.clear)
-                    .swipeActions {
-                        if index > player.index { Button("Remove",role:.destructive) { player.remove(at:index) } }
-                    }
+                if let track = player.track {
+                    Section("Now playing") {
+                        Label(player.title.isEmpty ? track.title : player.title,systemImage:"waveform").foregroundStyle(look.accent)
+                    }.listRowBackground(Color.clear)
                 }
-            }.listStyle(.plain).skinned().navigationTitle("Up Next")
-                .toolbar { Button("Done") { dismiss() } }
+                Section {
+                    ForEach(coming) { item in
+                        Button {
+                            player.select(item.place)
+                            dismiss()
+                        } label: {
+                            Label(item.song.title,systemImage:"music.note").foregroundStyle(Color.primary)
+                                .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                        }
+                    }
+                    .onMove { player.move($0,to:$1) }
+                    .onDelete { places in
+                        for place in places.map({ coming[$0].place }).sorted(by:>) { player.remove(at:place) }
+                    }
+                } header: { Text("Up next") } footer: {
+                    VStack(alignment:.leading,spacing:6) {
+                        if more > 0 { Text("And \(more.formatted()) more") }
+                        Text(coming.isEmpty ? "Nothing else is lined up." : "Hold a song and drag it to move it, or swipe left to take it out. Your saved playlists don’t change.")
+                    }
+                }.listRowBackground(Color.clear)
+            }.listStyle(.plain).environment(\.editMode,.constant(moving ? .active : .inactive)).skinned().navigationTitle("Up Next")
+                .toolbar {
+                    ToolbarItem(placement:.topBarTrailing) {
+                        MoveButton(name:"Move songs",moving:$moving).disabled(coming.isEmpty)
+                    }
+                    ToolbarItem(placement:.topBarTrailing) { Button("Done") { dismiss() } }
+                }
         }
     }
 }

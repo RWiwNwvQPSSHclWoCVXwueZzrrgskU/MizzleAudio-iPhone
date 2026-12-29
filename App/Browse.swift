@@ -33,9 +33,7 @@ struct AlbumTile: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     var body: some View {
-        NavigationLink {
-            AlbumView(album:album)
-        } label: {
+        NavigationLink(value:Stop.album(album)) {
             if across == 1 {
                 HStack(spacing:14) {
                     Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).frame(width:58,height:58)
@@ -103,7 +101,7 @@ struct ArtistList: View {
     var body: some View {
         ScrollViewReader { reader in
             List(artists) { artist in
-                NavigationLink { ArtistView(artist:artist) } label: {
+                NavigationLink(value:Stop.artist(artist)) {
                     HStack(spacing:12) {
                         Sleeve(tracks:artist.albums.first?.songs ?? [],preferEmbedded:artist.albums.first?.preferEmbedded ?? false)
                             .frame(width:46,height:46)
@@ -180,6 +178,8 @@ struct Browser: View {
     @State private var searching = false
     @State private var mode = 0
     @FocusState private var typing: Bool
+    @State private var pressed: String?
+    @State private var fading: Task<Void,Never>?
     private struct SearchKey: Hashable {
         let text: String
         let grouped: Bool
@@ -234,7 +234,7 @@ struct Browser: View {
         HStack(spacing:10) {
             HStack(spacing:8) {
                 Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                TextField("Artist, album or filename",text:$query)
+                TextField("Search music",text:$query)
                     .focused($typing).submitLabel(.search).autocorrectionDisabled().textInputAutocapitalization(.never)
                     .frame(maxHeight:.infinity)
                 if typing || !query.isEmpty {
@@ -251,6 +251,7 @@ struct Browser: View {
                     if stage.wide && stage.spread == .albums {
                         key("Show the player","rectangle.split.2x1") { stage.show(.split) }
                     }
+                    key("Forgotten music","archivebox") { digOut() }.disabled(library.shelf.albums.isEmpty)
                     key("Surprise me","dice") { surprise() }.disabled(library.shelf.albums.isEmpty)
                     key("Shuffle library","shuffle") { player.play(all,root:library.root,stamp:library.date,shuffle:true) }.disabled(all.isEmpty)
                 }
@@ -261,8 +262,31 @@ struct Browser: View {
         .animation(.easeInOut(duration:0.2),value:typing)
     }
     private func key(_ name: String, _ symbol: String, _ act: @escaping () -> Void) -> some View {
-        Button(action:act) { Image(systemName:symbol).font(.title3).frame(width:44,height:44).contentShape(Rectangle()) }
-            .buttonStyle(.plain).foregroundStyle(look.accent).accessibilityLabel(name)
+        let lit = pressed == name
+        return Button {
+            act()
+            light(name)
+        } label: {
+            Image(systemName:symbol).font(.title3).foregroundStyle(lit ? Look.pressed : look.accent)
+                .frame(width:42,height:44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(name)
+    }
+    /// Turns the button just pressed red for three seconds, so it's plain which one it was.
+    private func light(_ name: String) {
+        fading?.cancel()
+        withAnimation(.easeInOut(duration:0.1)) { pressed = name }
+        fading = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds:3_000_000_000) } catch { return }
+            withAnimation(.easeInOut(duration:0.5)) { pressed = nil }
+        }
+    }
+    /// Plays an album that's never been played. Once they all have been, one that hasn't been heard for the longest.
+    private func digOut() {
+        let on = player.track
+        let albums = library.plays.forgotten(library.shelf.albums.filter { album in !album.songs.contains { $0.id == on?.id } })
+        guard let album = albums.randomElement() else { return }
+        player.play(album.songs,root:library.root,stamp:library.date)
     }
     /// Plays a whole album picked at random, but not the one that's on.
     private func surprise() {
@@ -314,6 +338,7 @@ struct SongMenu: View {
             Button { library.toggle([track],in:last.id) } label: { Label("Add to “\(last.name)”",systemImage:"plus.circle") }
         }
         Button { stage.adding = Adding(songs:[track],name:track.title) } label: { Label("Add to playlist…",systemImage:"text.badge.plus") }
+        Button { stage.inspecting = track } label: { Label("Track information",systemImage:"info.circle") }
     }
 }
 
@@ -434,12 +459,16 @@ struct AlbumView: View {
     @EnvironmentObject private var player: Player
     @Environment(\.dismiss) private var dismiss
     @State private var upNext = false
+    @State private var time: String?
     var body: some View {
         List {
             VStack(spacing:12) {
                 Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).frame(maxWidth:220).shadow(radius:12)
                 Text(album.title).font(.title2.bold()).multilineTextAlignment(.center)
                 if !album.artist.isEmpty { Text(album.artist).foregroundStyle(.secondary) }
+                // The number of songs shows at once. The time joins it as soon as it's known.
+                Text((album.songs.count == 1 ? "1 song" : "\(album.songs.count.formatted()) songs") + (time.map { " · " + $0 } ?? ""))
+                    .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                 HStack(spacing:10) {
                     Button { play(false) } label: { Label("Play",systemImage:"play.fill").frame(maxWidth:.infinity) }
                     Button { play(true) } label: { Label("Shuffle",systemImage:"shuffle").frame(maxWidth:.infinity) }
@@ -456,6 +485,12 @@ struct AlbumView: View {
             ForEach(album.songs) { song in SongRow(song:song,songs:album.songs).listRowBackground(Color.clear) }
         }.listStyle(.plain).navigationBarTitleDisplayMode(.inline).skinned()
         .sheet(isPresented:$upNext) { QueueView() }
+        .task(id:album.songs.map(\.revision)) {
+            guard let root = library.root else { return }
+            let (seconds, missing) = await Lengths.shared.total(album.songs,root)
+            guard !Task.isCancelled, missing < album.songs.count else { return }
+            time = (missing > 0 ? "at least " : "") + FileFacts.total(seconds)
+        }
         // On an open iPhone Duo, choosing a cover brings in the player. Going back to all the covers closes the album.
         .onAppear { if stage.spread == .albums { stage.show(.split) } }
         .onChange(of:stage.spread) { _, next in if next == .albums && stage.wide { dismiss() } }
@@ -465,10 +500,22 @@ struct AlbumView: View {
     }
 }
 
+/// Shows or hides the handles for dragging.
+struct MoveButton: View {
+    let name: String
+    @Binding var moving: Bool
+    var body: some View {
+        Button { withAnimation(.easeInOut(duration:0.2)) { moving.toggle() } } label: {
+            Label(moving ? "Finish moving" : name,systemImage:moving ? "checkmark" : "arrow.up.arrow.down")
+        }
+    }
+}
+
 struct Collections: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var look: Look
     @State private var adding = false
+    @State private var moving = false
     @State private var name = ""
     @State private var query = ""
     private var needle: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
@@ -496,16 +543,25 @@ struct Collections: View {
         List {
             Section {
                 NavigationLink { MixView(kind:.favourites) } label: { Label("Favourites",systemImage:"heart.fill") }
+                NavigationLink { ContinueView() } label: { Label("Continue listening",systemImage:"play.circle") }
                 NavigationLink { MixView(kind:.recent) } label: { Label("Recently played",systemImage:"clock.arrow.circlepath") }
                 NavigationLink { MixView(kind:.most) } label: { Label("Most played",systemImage:"chart.bar.fill") }
             }.listRowBackground(look.surface)
             Section {
                 ForEach(library.lists) { list in
                     NavigationLink { MixView(kind:.list(list.id)) } label: { Label(list.name,systemImage:"music.note.list") }
-                }.onDelete { library.removeList($0) }
+                }
+                .onMove { library.moveLists($0,to:$1) }
+                .onDelete { library.removeList($0) }
                 Button { name = ""; adding = true } label: { Label("New playlist",systemImage:"plus.circle.fill") }
-            } footer: { Text("To add a song, swipe it to the right, or tap the playlist button in the player. Swipe a playlist left to delete it. Songs stay in your music folder.") }
+            } footer: { Text("To add a song, swipe it to the right, or tap the playlist button in the player. Hold a playlist and drag it to move it, or swipe it left to delete it. Songs stay in your music folder.") }
                 .listRowBackground(look.surface)
+        }
+        .environment(\.editMode,.constant(moving ? .active : .inactive))
+        .toolbar {
+            if library.lists.count > 1 {
+                ToolbarItem(placement:.topBarTrailing) { MoveButton(name:"Move playlists",moving:$moving) }
+            }
         }
     }
     @ViewBuilder private var results: some View {
@@ -523,11 +579,118 @@ struct Collections: View {
     }
 }
 
+/// Long recordings that were stopped partway, with how far they got.
+struct ContinueView: View {
+    private struct Item: Identifiable {
+        let song: Track
+        let seconds: Double
+        var duration: Double?
+        var id: String { song.path }
+    }
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var look: Look
+    @State private var items: [Item] = []
+    @State private var loaded = false
+    var body: some View {
+        Group {
+            if items.isEmpty && loaded { ContentUnavailableView("Nothing unfinished",systemImage:"play.circle") }
+            else {
+                List {
+                    Section {
+                        ForEach(items) { item in
+                            Button { player.play([item.song],root:library.root,stamp:library.date) } label: { row(item) }
+                                .buttonStyle(.plain)
+                        }
+                        .onDelete { places in
+                            guard let key = library.root?.key else { return }
+                            for place in places { player.forgetSpot(items[place].song.path,key:key) }
+                            items.remove(atOffsets:places)
+                        }
+                    } footer: { Text("Recordings over 20 minutes that you stopped partway. Tap one to carry on. Swipe left to forget your place. The file isn’t deleted.") }
+                }.listStyle(.plain)
+            }
+        }
+        .frame(maxWidth:.infinity,maxHeight:.infinity)
+        .navigationTitle("Continue listening")
+        .skinned()
+        .task(id:player.track?.id) { await load() }
+    }
+    private func row(_ item: Item) -> some View {
+        HStack(spacing:14) {
+            Sleeve(tracks:[item.song],preferEmbedded:true).frame(width:64,height:64)
+            VStack(alignment:.leading,spacing:6) {
+                Text(item.song.title).font(.body.weight(.medium)).lineLimit(2).multilineTextAlignment(.leading)
+                if let duration = item.duration, duration > 0 {
+                    ProgressView(value:min(item.seconds,duration),total:duration).tint(look.accent)
+                    Text("\(FileFacts.total(duration - item.seconds)) left").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                } else {
+                    Text("Stopped at \(FileFacts.length(item.seconds))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength:0)
+            if player.track?.id == item.song.id { Image(systemName:"waveform").foregroundStyle(look.accent) }
+        }.contentShape(Rectangle())
+    }
+    private func load() async {
+        guard let root = library.root else { return }
+        player.savePlace()
+        let spots = Player.savedSpots(root.key)
+        items = spots.unfinished.compactMap { path in
+            guard let song = library.catalogue.byPath[path], let spot = spots.at[path] else { return nil }
+            return Item(song:song,seconds:spot.seconds,duration:spot.duration)
+        }
+        loaded = true
+        // Places saved by older versions don't say how long the recording is.
+        for item in items where item.duration == nil {
+            let (seconds, missing) = await Lengths.shared.total([item.song],root)
+            if Task.isCancelled { return }
+            if missing == 0, let i = items.firstIndex(where:{ $0.id == item.id }) { items[i].duration = seconds }
+        }
+    }
+}
+
+/// The files behind a count in Settings, so they can be found and fixed.
+struct ProblemFiles: View {
+    enum Kind { case unread, untitled }
+    let kind: Kind
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var look: Look
+    @EnvironmentObject private var stage: Stage
+    var body: some View {
+        let tracks = library.catalogue.tracks
+        let songs = kind == .unread ? library.titles?.unread(in:tracks) ?? [] : library.titles?.untitled(in:tracks) ?? []
+        List {
+            Section {
+                ForEach(songs) { song in
+                    Button { stage.inspecting = song } label: {
+                        VStack(alignment:.leading,spacing:3) {
+                            Text((song.path as NSString).lastPathComponent).foregroundStyle(Color.primary)
+                            Text(library.root?.location(song) ?? "").font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                    }
+                }
+            } header: { Text(songs.count == 1 ? "1 file" : "\(songs.count.formatted()) files") } footer: {
+                Text(kind == .unread ? "Mizzle couldn’t read these files’ tags, so it goes by their folder names. They may be damaged, or their drive may have been unplugged. Tap one for more."
+                                     : "These files have no album name in their tags, so they’re grouped as Unknown album. Add one in a tag editor on your Mac, then rescan. Tap one for more.")
+            }.listRowBackground(look.surface)
+            if kind == .unread && !songs.isEmpty {
+                Button("Try reading them again") { library.rescan() }.disabled(library.scanning).listRowBackground(look.surface)
+            }
+        }
+        .navigationTitle(kind == .unread ? "Couldn’t be read" : "Unknown album")
+        .navigationBarTitleDisplayMode(.inline)
+        .skinned()
+    }
+}
+
 struct MixView: View {
     enum Kind: Equatable { case favourites, recent, most, list(UUID) }
     let kind: Kind
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @State private var time: String?
+    @State private var moving = false
     @State private var query = ""
     private var list: Mix? {
         guard case .list(let id) = kind else { return nil }
@@ -560,6 +723,10 @@ struct MixView: View {
         let all = paths.compactMap { library.catalogue.byPath[$0] }
         let songs = needle.isEmpty ? all : Catalogue(sorted:all).matching(needle,titles:library.titles)
         VStack {
+            if !all.isEmpty {
+                Text("\(all.count == 1 ? "1 song" : "\(all.count.formatted()) songs") · \(time ?? "adding up the time…")")
+                    .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
             if paths.count > all.count {
                 Text("\(paths.count - all.count) not in your library right now").font(.caption).foregroundStyle(.secondary)
             }
@@ -567,10 +734,14 @@ struct MixView: View {
             else if songs.isEmpty { ContentUnavailableView.search(text:needle) }
             else if let list {
                 List {
+                    Section {
                     ForEach(songs) { song in SongRow(song:song,songs:songs,list:following).listRowBackground(Color.clear) }
                         .onMove(perform:needle.isEmpty ? { library.move(songs.map(\.path),from:$0,to:$1,in:list.id) } : nil)
                         .onDelete { places in library.drop(places.map { songs[$0].path },from:list.id) }
-                }.listStyle(.plain)
+                    } footer: {
+                        if needle.isEmpty { Text("To change the order, hold a song and drag it, or tap the arrows at the top. Swipe left to take one out.").listRowBackground(Color.clear) }
+                    }
+                }.listStyle(.plain).environment(\.editMode,.constant(moving && needle.isEmpty ? .active : .inactive))
             }
             else { TrackList(songs:songs,list:following,counts:kind == .most ? library.plays.counts : [:]) }
         }
@@ -578,13 +749,20 @@ struct MixView: View {
         .navigationTitle(title)
         .skinned()
         .searchable(text:$query,prompt:"Search \(title)")
+        .task(id:all.map(\.revision)) {
+            guard let root = library.root, !all.isEmpty else { return }
+            let (seconds, missing) = await Lengths.shared.total(all,root)
+            guard !Task.isCancelled else { return }
+            if missing == all.count { time = "time not known" }
+            else { time = (missing > 0 ? "at least " : "") + FileFacts.total(seconds) }
+        }
         .toolbar {
             ToolbarItem(placement:.topBarTrailing) {
                 Button { player.play(songs,root:library.root,stamp:library.date,shuffle:true,list:following) }
                 label: { Label("Shuffle",systemImage:"shuffle") }.disabled(songs.isEmpty)
             }
             if list != nil && !songs.isEmpty && needle.isEmpty {
-                ToolbarItem(placement:.topBarTrailing) { EditButton() }
+                ToolbarItem(placement:.topBarTrailing) { MoveButton(name:"Move songs",moving:$moving) }
             }
         }
     }

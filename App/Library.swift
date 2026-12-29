@@ -71,6 +71,13 @@ final class MusicRoot: @unchecked Sendable {
         marks = parts.map(\.mark)
     }
     func part(of track: Track) -> Part? { FolderBook.owner(of: track.path, marks: marks).map { parts[$0.index] } }
+    /// Where a song is, starting from the folder being followed.
+    func location(_ track: Track) -> String {
+        guard let (i, path) = FolderBook.owner(of: track.path, marks: marks) else { return "Not in your library right now" }
+        let folder = parts[i].folder
+        let first = folder.key == OwnFolder.key ? OwnFolder.name : folder.url.lastPathComponent
+        return ([first] + path.split(separator: "/").dropLast().map(String.init)).joined(separator: " › ")
+    }
     func file(_ track: Track) -> URL {
         guard let (i, path) = FolderBook.owner(of: track.path, marks: marks) else {
             return URL(fileURLWithPath: "/nowhere/" + track.path)
@@ -614,7 +621,10 @@ final class Library: ObservableObject {
         useTitles = true
         if let name = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: name) }
         Store.tidy(keeping: [])
-        Task { await Artwork.shared.clear() }
+        Task {
+            await Artwork.shared.clear()
+            await Lengths.shared.clear()
+        }
     }
 
     func cancel() {
@@ -797,6 +807,7 @@ final class Library: ObservableObject {
         guard let i = lists.firstIndex(where: { $0.id == id }) else { return }
         change(i) { list in list.paths.removeAll { paths.contains($0) } }
     }
+    func moveLists(_ from: IndexSet, to: Int) { lists.move(fromOffsets: from, toOffset: to); persist() }
     func removeList(_ index: IndexSet) { lists.remove(atOffsets: index); persist() }
     func toggle(_ songs: [Track], in id: UUID) {
         guard let i = lists.firstIndex(where: { $0.id == id }) else { return }

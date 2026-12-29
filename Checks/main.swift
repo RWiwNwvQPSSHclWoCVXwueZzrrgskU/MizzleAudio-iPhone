@@ -247,6 +247,72 @@ check(again?.list == Mix.favourites, "Still linked after the app is closed")
 struct OldSaved: Codable { var queue: [String]; var original: [String]? }
 check(try PropertyListDecoder().decode(Lineup.Saved.self, from: PropertyListEncoder().encode(OldSaved(queue: ["a"], original: nil))).list == nil, "A queue saved by an older version still opens")
 
+// Continue listening
+var halfway = Spots()
+halfway.note("one", seconds: 100, duration: 7200, now: Date(timeIntervalSince1970: 1))
+halfway.note("two", seconds: 200, duration: 3600, now: Date(timeIntervalSince1970: 2))
+check(halfway.unfinished == ["two", "one"] && halfway.at["two"]?.duration == 3600, "Unfinished sets, latest first, with their length")
+halfway.forget("two")
+check(halfway.unfinished == ["one"], "Forget a place")
+struct OldSpot: Codable { var seconds: Double; var date: Date }
+struct OldSpots: Codable { var at: [String: OldSpot] }
+let oldPlaces = try JSONDecoder().decode(Spots.self, from: JSONEncoder().encode(OldSpots(at: ["set": OldSpot(seconds: 50, date: Date())])))
+check(oldPlaces.start("set") == 50 && oldPlaces.at["set"]?.duration == nil, "Places saved before still open")
+
+// Forgotten music
+struct OldPlays: Codable { var counts: [String: Int]; var recent: [String] }
+var heardBefore = try JSONDecoder().decode(Plays.self, from: JSONEncoder().encode(OldPlays(counts: ["Aa/X/1.mp3": 3], recent: ["Aa/X/1.mp3"])))
+check(heardBefore.counts["Aa/X/1.mp3"] == 3, "Play counts from before are kept")
+let boxes = ["X", "Y", "Z"].map { n in Album(id: n, songs: [track("Aa/\(n)/1.mp3"), track("Aa/\(n)/2.mp3")]) }
+check(heardBefore.forgotten(boxes).map(\.id) == ["Y", "Z"], "Albums never played come first")
+heardBefore.add("Aa/Z/2.mp3", now: Date(timeIntervalSince1970: 100))
+heardBefore.add("Aa/Y/1.mp3", now: Date(timeIntervalSince1970: 200))
+check(heardBefore.forgotten(boxes).map(\.id) == ["X"], "Then those left the longest. One with no date counts as oldest")
+heardBefore.add("Aa/X/1.mp3", now: Date(timeIntervalSince1970: 300))
+check(heardBefore.forgotten(boxes).map(\.id) == ["Z"] && heardBefore.forgotten([]).isEmpty, "And it moves on once you've heard it")
+
+// Moving songs in Up Next
+var up = Lineup(Array(l[0..<6]), start: l[1], shuffle: false)
+up.move(IndexSet([3]), to: 0)
+check(up.queue == [l[0], l[1], l[5], l[2], l[3], l[4]] && up.current == l[1] && up.original == up.queue, "Drag a song up to play next")
+up.move(IndexSet([0]), to: 4)
+check(up.queue == Array(l[0..<6]), "And back to the end")
+up.move(IndexSet([0, 1]), to: 3)
+check(up.queue == [l[0], l[1], l[4], l[2], l[3], l[5]], "Two at once")
+up.move(IndexSet([9]), to: 0)
+up.move(IndexSet([0]), to: 9)
+check(up.queue == [l[0], l[1], l[4], l[2], l[3], l[5]], "Places that don't exist change nothing")
+var upMixed = Lineup(Array(l[0..<5]), start: nil, shuffle: true)
+upMixed.move(IndexSet([3]), to: 0)
+check(upMixed.original == Array(l[0..<5]) && Set(upMixed.queue) == Set(l[0..<5]), "While shuffled, the usual order is still kept")
+
+// Track information
+let code = FileFacts.code
+check(code("flac") == 0x666C6163 && FileFacts.codec(code("flac")) == "FLAC (lossless)" && FileFacts.codec(code(".mp3")) == "MP3" && FileFacts.codec(code("aac ")) == "AAC", "Name the codec")
+check(FileFacts.codec(code("ac-3")) == "AC-3" && FileFacts.codec(1) == "Unknown", "Even an unusual one")
+check(FileFacts.depth(code("flac"), flags: 3, bits: 0) == 24 && FileFacts.depth(code("alac"), flags: 1, bits: 0) == 16 && FileFacts.depth(code("lpcm"), flags: 12, bits: 24) == 24
+      && FileFacts.depth(code(".mp3"), flags: 0, bits: 0) == nil, "Bit depth, where there is one")
+check(FileFacts.rate(FileFacts.average(bytes: 9_600_000, seconds: 240)) == "320 kbps" && FileFacts.average(bytes: 5, seconds: 0) == 0 && FileFacts.length(3725) == "1:02:05" && FileFacts.length(65) == "1:05", "Bitrate and length")
+
+check([20.0, 3540, 3600, 6120, 360_000].map { FileFacts.total($0) } == ["under a minute", "59 min", "1 hr", "1 hr 42 min", "100 hr"], "Playing time of a playlist")
+
+// Files with problems
+let odd = [track("Odd/1.mp3"), track("Odd/2.mp3"), track("Odd/3.mp3")]
+let oddIndex = TitleIndex(tracks: odd, cache: [odd[0].revision: AlbumTag(title: "", artist: "A"), odd[1].revision: AlbumTag(title: "Fine", artist: "A")])
+check(oddIndex.untitled(in: odd) == [odd[0]] && oddIndex.unread(in: odd) == [odd[2]] && oddIndex.missingTitle == 1 && oddIndex.unreadable == 1, "The files shown match the counts")
+
+// From the player to the library
+let hits = [track("Various/Hits/1.mp3"), track("Various/Hits/2.mp3")], nevermind = [track("Nirvana/Nevermind/1.mp3")]
+var credit: [String: AlbumTag] = [:]
+credit[hits[0].path] = AlbumTag(title: "Hits", artist: "Oasis")
+credit[hits[1].path] = AlbumTag(title: "Hits", artist: "Nirvana feat. Somebody")
+credit[nevermind[0].path] = AlbumTag(title: "Nevermind", artist: "Nirvana")
+let shelves = Shelf(albums: [Album(id: "h", songs: hits, title: "Hits"), Album(id: "n", songs: nevermind, title: "Nevermind")], tags: credit)
+check(shelves.album(of: hits[1])?.title == "Hits" && shelves.album(of: hits[1])?.songs.count == 2, "The album name opens the whole album")
+check(shelves.artist(of: hits[1])?.name == "Nirvana" && shelves.artist(of: hits[1])?.albums.count == 2, "The artist name finds everything by them, from a compilation too")
+check(shelves.album(of: track("Gone/1.mp3")) == nil && shelves.artist(of: track("Gone/1.mp3")) == nil, "A song that's left the library opens nothing")
+check(Stop.album(shelves.albums[0]) == Stop.album(shelves.albums[0]) && Stop.album(shelves.albums[0]) != Stop.album(shelves.albums[1]), "Pages are told apart")
+
 // Crossfade
 let one = track("A/X/1.mp3"), two = track("A/X/2.mp3"), other = track("A/Y/1.mp3")
 check(!Blend.suits(one, two, shuffled: false, noGap: true) && Blend.suits(one, other, shuffled: false, noGap: true)

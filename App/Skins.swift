@@ -19,6 +19,9 @@ final class Look: ObservableObject {
     // The last cover's colour stays until another cover arrives.
     @Published private var fromCover = CoverTint.RGB(r: 0.24, g: 0.65, b: 1)
 
+    /// The red for a button that's on, or has just been pressed. The same on every skin.
+    static let pressed = Color(red: 1, green: 0.27, blue: 0.23)
+
     var accent: Color { Self.accent(skin, cover: fromCover) }
     var surface: Color { skin == .mizzle ? Color(red: 0.082, green: 0.09, blue: 0.11) : Color.white.opacity(0.09) }
     var backdrop: LinearGradient { Self.backdrop(skin, cover: fromCover) }

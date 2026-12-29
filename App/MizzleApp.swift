@@ -8,6 +8,17 @@ final class Stage: ObservableObject {
     @Published var tall = true
     /// Songs to put in a playlist. Home shows the list to choose from.
     @Published var adding: Adding?
+    /// The song whose information is showing.
+    @Published var inspecting: Track?
+    @Published var tab = 0
+    /// The pages open in the Library, one on top of the other.
+    @Published var path: [Stop] = []
+    /// Opens a page in the Library from somewhere else. Back returns to whatever was there before.
+    func open(_ stop: Stop) {
+        tab = 0
+        if path.last != stop { path.append(stop) }
+        if spread != .split { show(.split) }
+    }
     @Published private(set) var spread = Spread(rawValue: UserDefaults.standard.string(forKey: "spread") ?? "") ?? .split
     @Published var playerOnLeft = UserDefaults.standard.bool(forKey: "playerOnLeft") {
         didSet { UserDefaults.standard.set(playerOnLeft, forKey: "playerOnLeft") }
@@ -20,6 +31,7 @@ final class Stage: ObservableObject {
     }
     func startAgain() {
         playerOnLeft = false
+        path = []
         show(.split)
     }
 }
@@ -67,7 +79,6 @@ struct Home: View {
     @Environment(\.horizontalSizeClass) private var wideness
     @State private var picker = false
     @State private var full = false
-    @State private var tab = 0
     @State private var message: String?
     private var spread: Spread { stage.spread.shown(hasSong: player.track != nil) }
     private var beside: Bool { stage.wide && spread == .split }
@@ -78,8 +89,15 @@ struct Home: View {
             } else {
                 // The two sides change places by turning the row around, so the library keeps its place.
                 HStack(spacing: 0) {
-                TabView(selection: $tab) {
-                    stack { Browser(picker:$picker) }
+                TabView(selection: $stage.tab) {
+                    withPlayer(NavigationStack(path:$stage.path) {
+                        Browser(picker:$picker).navigationDestination(for:Stop.self) { stop in
+                            switch stop {
+                            case .album(let album): AlbumView(album:album)
+                            case .artist(let artist): ArtistView(artist:artist)
+                            }
+                        }
+                    })
                         .tabItem { Label("Library", systemImage:"square.grid.2x2.fill") }.tag(0)
                     stack { Collections() }
                         .tabItem { Label("Playlists",systemImage:"music.note.list") }.tag(1)
@@ -119,7 +137,7 @@ struct Home: View {
                 if full { full = false; if spread == .albums { stage.show(.split) } }
             } else if spread == .player { stage.show(.split); full = true }
         }
-        .onChange(of: stage.spread) { _, next in if next == .albums && stage.wide { tab = 0 } }
+        .onChange(of: stage.spread) { _, next in if next == .albums && stage.wide { stage.tab = 0 } }
         .tint(look.accent)
         .onAppear {
             player.played = { [weak library = library] in library?.played($0) }
@@ -136,12 +154,13 @@ struct Home: View {
             player.restore(library.catalogue.byPath, root: library.root, stamp: date)
         }
         .onChange(of: library.root?.key) { previous, next in
-            if previous != nil && previous != next { player.clear(); tab = 0; full = false }
+            if previous != nil && previous != next { player.clear(); stage.tab = 0; stage.path = []; full = false }
         }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.folder], allowsMultipleSelection:false) { result in
             do { if let url = try result.get().first { library.add(url) } }
             catch { message = error.localizedDescription }
         }
+        .sheet(item:$stage.inspecting) { TrackInfo(track:$0) }
         .sheet(item:$stage.adding) { PlaylistPicker(adding:$0) }
         .sheet(isPresented:$full) { PlayingView().presentationDragIndicator(.visible) }
         .onReceive(library.$problem) { if let value = $0 { message = value } }
@@ -151,9 +170,12 @@ struct Home: View {
         } message: { Text(message ?? "") }
     }
     private func stack<BodyContent:View>(@ViewBuilder content: () -> BodyContent) -> some View {
+        withPlayer(NavigationStack { content() })
+    }
+    private func withPlayer<Pages:View>(_ pages: Pages) -> some View {
         // The page ends where the player bar begins, so the last row can always be reached.
         VStack(spacing:0) {
-            NavigationStack { content() }
+            pages
             if player.track != nil && !beside {
                 MiniPlayer { if stage.wide { stage.show(.split) } else { full = true } }
             }
@@ -390,21 +412,33 @@ struct Options: View {
                 }
                 if let index = library.titles {
                     if index.missingTitle > 0 {
-                        LabeledContent("Tracks in Unknown album", value: index.missingTitle.formatted())
+                        NavigationLink { ProblemFiles(kind: .untitled) } label: {
+                            LabeledContent("Tracks in Unknown album", value: index.missingTitle.formatted())
+                        }
                     }
                     if index.unreadable > 0 && library.titleProgress == nil {
-                        Text("Couldn’t read tags for \(index.unreadable.formatted()) tracks. Using folder names for those tracks. Rescan to retry.")
-                            .font(.footnote).foregroundStyle(.orange)
+                        NavigationLink { ProblemFiles(kind: .unread) } label: {
+                            LabeledContent("Tracks that couldn’t be read", value: index.unreadable.formatted()).foregroundStyle(.orange)
+                        }
                     }
                 }
                 Text("Album title combines matching titles across folders and artists, like Mizzle on Mac. Tracks with no album tag share Unknown album. Songs play in track number order. Choose Folder to keep separate editions apart, in file name order.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("What the buttons do") {
+                explain("archivebox", "Forgotten music, in the Library", "Picks an album you’ve never played in Mizzle. Once you’ve played them all, it picks one you haven’t heard for a long time.")
                 explain("dice", "Surprise me, in the Library", "Picks one album at random and plays it in order.")
                 explain("shuffle", "Shuffle, in the Library", "Plays every song you have, all mixed up.")
                 explain("shuffle", "Shuffle, in the player", "Mixes up the songs that are lined up. It’s red when it’s on. Tap it again to go back to their usual order.")
                 explain("repeat", "Repeat, in the player", "Tap once to repeat everything that’s lined up, and again to repeat just this song, which shows a small 1. A third tap turns it off. It’s red when it’s on.")
+            }
+            Section("Finding what’s playing") {
+                explain("rectangle.stack", "Album name, in the player", "Tap it to open the album that song is on.")
+                explain("music.mic", "Artist name, in the player", "Tap it to see everything you have by them. The song keeps playing.")
+            }
+            Section("More about a song") {
+                explain("info.circle", "Track information", "Tap the format in the player, or ••• beside a song, to see where the file is and how good it is.")
+                explain("arrow.up.arrow.down", "Moving songs", "In a playlist or Up Next, hold a song and drag it, or tap this button for handles. Playlists keep their new order. Moving songs in Up Next leaves the playlist as it was.")
             }
             Section("Adding to a playlist") {
                 explain("text.badge.plus", "From the player", "Tap this button to put the song that’s playing in a playlist, or start a new one.")
@@ -431,7 +465,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.6.0")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.6.6")
             }
     }
 }

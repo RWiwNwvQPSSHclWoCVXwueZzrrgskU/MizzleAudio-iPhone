@@ -171,6 +171,10 @@ struct TitleIndex: Sendable {
     let unreadable: Int
     let missingTitle: Int
 
+    /// The songs behind the two counts in Settings.
+    func unread(in tracks: [Track]) -> [Track] { tracks.filter { byPath[$0.path] == nil } }
+    func untitled(in tracks: [Track]) -> [Track] { tracks.filter { byPath[$0.path]?.title.isEmpty == true } }
+
     static func displayTitle(_ value: String) -> String {
         value.isEmpty ? "Unknown album" : value
     }
@@ -290,6 +294,19 @@ struct Artist: Identifiable, Sendable {
 }
 
 /// Everything the Library tab shows, worked out once away from the screen.
+/// A page opened from the Library.
+enum Stop: Hashable, Sendable {
+    case album(Album), artist(Artist)
+    var id: String {
+        switch self {
+        case .album(let album): return "album|" + album.id
+        case .artist(let artist): return "artist|" + artist.id
+        }
+    }
+    static func == (a: Stop, b: Stop) -> Bool { a.id == b.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
 struct Shelf: Sendable {
     var titled = false
     var albums: [Album] = []
@@ -333,6 +350,11 @@ struct Shelf: Sendable {
         }
         artistLetters = Letter.stops(artists.map { ($0.name, $0.id) })
     }
+
+    /// The album a song is on, as the Library shows it.
+    func album(of song: Track) -> Album? { albums.first { $0.songs.contains { $0.id == song.id } } }
+    /// The song's own artist, even when it's on a compilation.
+    func artist(of song: Track) -> Artist? { artists.first { $0.albums.contains { $0.songs.contains { $0.id == song.id } } } }
 
     /// Albums for a search: those named in it first, then those holding a song that was found.
     func albums(for input: String, songs: [Track]) -> [Album] {
@@ -422,6 +444,19 @@ struct Lineup: Sendable {
         index = queue[..<index].reduce(0) { $0 + (gone($1) ? 0 : 1) }
         queue.removeAll(where: gone)
         original.removeAll(where: gone)
+    }
+    /// Moves songs still to come. The places count from the next song.
+    mutating func move(_ from: IndexSet, to: Int) {
+        guard current != nil else { return }
+        var coming = Array(queue[(index + 1)...])
+        let picked = from.filter { coming.indices.contains($0) }
+        guard !picked.isEmpty, (0...coming.count).contains(to) else { return }
+        let moving = picked.map { coming[$0] }
+        let spot = to - picked.filter { $0 < to }.count
+        for i in picked.reversed() { coming.remove(at: i) }
+        coming.insert(contentsOf: moving, at: spot)
+        queue = Array(queue[...index]) + coming
+        if !shuffled { original = queue }
     }
     /// Only songs still to come can be taken out.
     mutating func remove(at position: Int) {
@@ -760,7 +795,12 @@ struct Mix: Identifiable, Codable, Sendable {
 
 /// How far you got in each long recording. Ordinary songs always start at the beginning.
 struct Spots: Codable, Equatable, Sendable {
-    struct Spot: Codable, Equatable, Sendable { var seconds: Double; var date: Date }
+    struct Spot: Codable, Equatable, Sendable {
+        var seconds: Double
+        var date: Date
+        /// Places saved before 0.6.3 don't have this.
+        var duration: Double?
+    }
     static let long = 1200.0
     static let most = 300
     private(set) var at: [String: Spot] = [:]
@@ -769,27 +809,45 @@ struct Spots: Codable, Equatable, Sendable {
         guard duration >= Self.long, seconds.isFinite else { return }
         // Barely started, or as good as finished.
         guard seconds > 30, seconds < duration - 60 else { at[path] = nil; return }
-        at[path] = Spot(seconds: seconds, date: now)
+        at[path] = Spot(seconds: seconds, date: now, duration: duration)
         if at.count > Self.most, let oldest = at.min(by: { $0.value.date < $1.value.date }) { at[oldest.key] = nil }
     }
     func start(_ path: String) -> Double? { at[path]?.seconds }
+    mutating func forget(_ path: String) { at[path] = nil }
+    /// Unfinished recordings, the one heard last first.
+    var unfinished: [String] {
+        at.sorted { $0.value.date == $1.value.date ? $0.key < $1.key : $0.value.date > $1.value.date }.map(\.key)
+    }
 }
 
 /// What's been played, for the lists that fill themselves in.
 struct Plays: Codable, Equatable, Sendable {
     private(set) var counts: [String: Int] = [:]
     private(set) var recent: [String] = []
+    /// When each song was last heard. Kept since 0.6.3.
+    private(set) var last: [String: Date]?
     static let shown = 100
 
-    mutating func add(_ path: String) {
+    mutating func add(_ path: String, now: Date = Date()) {
         counts[path, default: 0] += 1
+        last = (last ?? [:]).merging([path: now]) { _, new in new }
         recent.removeAll { $0 == path }
         recent.insert(path, at: 0)
         if recent.count > Self.shown { recent.removeLast(recent.count - Self.shown) }
         if counts.count > 5000 {
             let fresh = Set(recent)
-            for old in counts.filter({ !fresh.contains($0.key) }).sorted(by: { $0.value < $1.value }).prefix(500) { counts[old.key] = nil }
+            for old in counts.filter({ !fresh.contains($0.key) }).sorted(by: { $0.value < $1.value }).prefix(500) {
+                counts[old.key] = nil
+                last?[old.key] = nil
+            }
         }
+    }
+    /// Albums to dig out: those with nothing in them ever played, or else the ones left alone the longest.
+    func forgotten(_ albums: [Album]) -> [Album] {
+        let never = albums.filter { album in !album.songs.contains { counts[$0.path] != nil } }
+        if !never.isEmpty { return never }
+        let dated = albums.map { album in (album, album.songs.compactMap { last?[$0.path] }.max() ?? .distantPast) }
+        return dated.sorted { $0.1 < $1.1 }.prefix(max(1, albums.count / 10)).map { $0.0 }
     }
     var most: [String] {
         let place = Dictionary(uniqueKeysWithValues: recent.enumerated().map { ($1, $0) })
@@ -798,6 +856,46 @@ struct Plays: Codable, Equatable, Sendable {
             let x = place[a.key] ?? Int.max, y = place[b.key] ?? Int.max
             return x == y ? a.key < b.key : x < y
         }.prefix(Self.shown).map(\.key))
+    }
+}
+
+/// What a sound file is made of, in words.
+enum FileFacts {
+    static func code(_ text: String) -> UInt32 { text.utf8.reduce(0) { $0 << 8 | UInt32($1) } }
+
+    static func codec(_ id: UInt32, isFloat: Bool = false) -> String {
+        switch id {
+        case code("flac"): return "FLAC (lossless)"
+        case code("alac"): return "Apple Lossless (ALAC)"
+        case code("lpcm"): return isFloat ? "PCM, floating point (lossless)" : "PCM (lossless)"
+        case code(".mp3"): return "MP3"
+        case code(".mp2"): return "MP2"
+        case code("aac "): return "AAC"
+        case code("aach"), code("aacp"): return "HE-AAC"
+        case code("opus"): return "Opus"
+        default:
+            let bytes = [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: id >> UInt32($0)) }
+            let name = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+            return bytes.allSatisfy { (32..<127).contains($0) } && !name.isEmpty ? name.uppercased() : "Unknown"
+        }
+    }
+    /// FLAC and Apple Lossless keep their depth in the flags. MP3 and AAC don't have one.
+    static func depth(_ id: UInt32, flags: UInt32, bits: UInt32) -> Int? {
+        if id == code("flac") || id == code("alac") { return [1: 16, 2: 20, 3: 24, 4: 32][flags] }
+        return id == code("lpcm") && bits > 0 ? Int(bits) : nil
+    }
+    static func average(bytes: Int64, seconds: Double) -> Double { seconds > 0 ? Double(bytes) * 8 / seconds : 0 }
+    static func rate(_ bitsPerSecond: Double) -> String { "\(Int((bitsPerSecond / 1000).rounded()).formatted()) kbps" }
+    /// A playlist's playing time, such as 1 hr 42 min.
+    static func total(_ seconds: Double) -> String {
+        let minutes = Int((max(0, seconds) / 60).rounded())
+        if minutes < 1 { return "under a minute" }
+        if minutes < 60 { return "\(minutes) min" }
+        return minutes % 60 == 0 ? "\((minutes / 60).formatted()) hr" : "\((minutes / 60).formatted()) hr \(minutes % 60) min"
+    }
+    static func length(_ seconds: Double) -> String {
+        let n = Int(max(0, seconds).rounded())
+        return n >= 3600 ? String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60) : String(format: "%d:%02d", n / 60, n % 60)
     }
 }
 

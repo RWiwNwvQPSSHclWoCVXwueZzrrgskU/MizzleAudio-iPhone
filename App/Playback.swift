@@ -32,6 +32,75 @@ private func coordinatedFile(_ track: Track, _ root: MusicRoot) throws -> AVAudi
     return file
 }
 
+/// How long songs are, for adding up playlists. Each is looked up once, then remembered.
+actor Lengths {
+    static let shared = Lengths()
+    private static var file: URL { Store.folder.appendingPathComponent("Lengths.plist") }
+    private var known: [String: Double]?
+
+    /// The total, and how many songs couldn't be measured.
+    func total(_ songs: [Track], _ root: MusicRoot) async -> (seconds: Double, missing: Int) {
+        var found = known ?? (try? Data(contentsOf: Self.file)).flatMap { try? PropertyListDecoder().decode([String: Double].self, from: $0) } ?? [:]
+        let new = songs.filter { found[$0.revision] == nil }
+        if !new.isEmpty {
+            await withTaskGroup(of: (String, Double?).self) { group in
+                var todo = new.makeIterator()
+                for _ in 0..<3 { if let song = todo.next() { group.addTask { (song.revision, await Self.measure(song, root)) } } }
+                for await (key, seconds) in group {
+                    if let seconds { found[key] = seconds }
+                    if !Task.isCancelled, let song = todo.next() { group.addTask { (song.revision, await Self.measure(song, root)) } }
+                }
+            }
+        }
+        // Another playlist may have been added up in the meantime.
+        known = (known ?? [:]).merging(found) { _, new in new }
+        if !new.isEmpty {
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            if let bytes = try? encoder.encode(known) { try? bytes.write(to: Self.file, options: .atomic) }
+        }
+        return (songs.reduce(0) { $0 + (found[$1.revision] ?? 0) }, songs.filter { found[$0.revision] == nil }.count)
+    }
+    private static func measure(_ song: Track, _ root: MusicRoot) async -> Double? {
+        guard let seconds = try? await AVURLAsset(url: root.file(song)).load(.duration).seconds, seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }
+    func clear() {
+        known = nil
+        try? FileManager.default.removeItem(at: Self.file)
+    }
+}
+
+/// Everything Track information shows.
+struct TrackFacts: Sendable {
+    let codec: String
+    let bitrate: String
+    let depth: String
+    let rate: String
+    let channels: String
+    let length: String
+
+    static func read(_ track: Track, _ root: MusicRoot) async throws -> TrackFacts {
+        try await Task.detached(priority: .userInitiated) {
+            let file = try coordinatedFile(track, root)
+            let about = file.fileFormat.streamDescription.pointee
+            let seconds = Double(file.length) / file.processingFormat.sampleRate
+            let isFloat = about.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            let sound = try? await AVURLAsset(url: root.file(track)).loadTracks(withMediaType: .audio).first?.load(.estimatedDataRate)
+            let given = Double(sound ?? 0)
+            // Working it out from the size counts the cover as well, so it's only used when the file doesn't say.
+            let bits = given > 0 ? given : FileFacts.average(bytes: track.bytes, seconds: seconds)
+            let depth = FileFacts.depth(about.mFormatID, flags: about.mFormatFlags, bits: about.mBitsPerChannel)
+            return TrackFacts(codec: FileFacts.codec(about.mFormatID, isFloat: isFloat),
+                              bitrate: FileFacts.rate(bits) + (given > 0 ? "" : " average"),
+                              depth: depth.map { "\($0)-bit" } ?? "Not used by this format",
+                              rate: String(format: "%g kHz", file.fileFormat.sampleRate / 1000),
+                              channels: file.fileFormat.channelCount == 1 ? "Mono" : "Stereo",
+                              length: FileFacts.length(seconds))
+        }.value
+    }
+}
+
 /// Midnight's levelling. Quiet parts come up and loud parts come down, then sudden peaks are caught before they can crackle.
 private struct Leveller {
     let comp = Self.unit(kAudioUnitSubType_DynamicsProcessor)
@@ -278,7 +347,7 @@ final class Player: NSObject, ObservableObject {
     private var root: MusicRoot? {
         didSet {
             guard let root, root.key != oldValue?.key else { return }
-            spots = UserDefaults.standard.data(forKey: "spots-" + root.key).flatMap { try? JSONDecoder().decode(Spots.self, from: $0) } ?? Spots()
+            spots = Self.savedSpots(root.key)
         }
     }
     private var spots = Spots()
@@ -365,6 +434,11 @@ final class Player: NSObject, ObservableObject {
         lineup.follow(from: old, to: new)
         queueChanged()
     }
+    /// Changes what plays next. The playlist it came from isn't touched.
+    func move(_ from: IndexSet, to: Int) {
+        lineup.move(from, to: to)
+        queueChanged()
+    }
     func remove(at position: Int) {
         lineup.remove(at: position)
         queueChanged()
@@ -425,6 +499,16 @@ final class Player: NSObject, ObservableObject {
             encoder.outputFormat = .binary
             if let bytes = try? encoder.encode(lineup.saved) { try? bytes.write(to: file, options: .atomic) }
         }
+    }
+    /// Places in long recordings, for Continue listening.
+    static func savedSpots(_ key: String) -> Spots {
+        UserDefaults.standard.data(forKey: "spots-" + key).flatMap { try? JSONDecoder().decode(Spots.self, from: $0) } ?? Spots()
+    }
+    func forgetSpot(_ path: String, key: String) {
+        var saved = Self.savedSpots(key)
+        saved.forget(path)
+        UserDefaults.standard.set(try? JSONEncoder().encode(saved), forKey: "spots-" + key)
+        if root?.key == key { spots = saved }
     }
     private func noteSpot() {
         guard let root, let track, duration >= Spots.long else { return }
