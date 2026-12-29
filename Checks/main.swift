@@ -212,6 +212,41 @@ check(picks.paths == ["c"], "Tapping again takes them out")
 picks.add(["c", "d", "d"])
 check(picks.paths == ["c", "d"], "A song is never added twice")
 
+// Changing a playlist while it plays
+let l = (0..<8).map { track("L/\($0).mp3") }
+func ids(_ songs: [Track]) -> [String] { songs.map(\.path) }
+var live = Lineup(Array(l[0..<4]), start: l[1], shuffle: false)
+live.list = Mix.favourites
+live.follow(from: ids(Array(l[0..<4])), to: Array(l[0..<6]))
+check(live.queue == Array(l[0..<6]) && live.current == l[1] && live.original == live.queue, "Songs added to the playlist are played after the rest")
+live.playNext([l[7]])
+live.follow(from: ids(Array(l[0..<6])), to: [l[0], l[1], l[2], l[4], l[5]])
+check(live.queue == [l[0], l[1], l[7], l[2], l[4], l[5]], "Taken out, so not played. Play next stays")
+live.follow(from: ids([l[0], l[1], l[2], l[4], l[5]]), to: [l[1], l[5], l[0], l[2], l[4]])
+check(live.current == l[1] && live.queue == [l[1], l[7], l[5], l[0], l[2], l[4]], "A new order is followed")
+live.follow(from: ids([l[1], l[5], l[0], l[2], l[4]]), to: [l[5], l[0], l[2], l[4], l[3]])
+check(live.current == l[1] && live.queue.last == l[3], "Taking out the song that's on doesn't stop it")
+live.remove(at: 2)
+let shorter = live.queue
+live.follow(from: ids([l[5], l[0], l[2], l[4], l[3]]), to: [l[5], l[0], l[2], l[4], l[3], l[6]])
+check(live.queue == shorter + [l[6]], "Something removed from Up Next doesn't come back")
+for _ in 0..<50 {
+    var mixed = Lineup(Array(l[0..<4]), start: nil, shuffle: true)
+    mixed.index = 2
+    let heard = Array(mixed.queue[0...2])
+    mixed.follow(from: ids(Array(l[0..<4])), to: Array(l[0..<7]))
+    precondition(Array(mixed.queue[0...2]) == heard && Set(mixed.queue) == Set(l[0..<7]) && mixed.queue.count == 7 && mixed.original == Array(l[0..<7]))
+}
+check(true, "Shuffled: added songs land somewhere still to come, each once")
+var last = Lineup([l[0]], start: nil, shuffle: false)
+last.list = Mix.favourites
+last.follow(from: ids([l[0]]), to: [l[0], l[1]])
+check(last.queue == [l[0], l[1]], "Added during the last song")
+let again = Lineup(last.saved, place: Lineup.Place(key: "K", path: l[0].path, index: 0, seconds: 0, duration: 1), songs: Dictionary(uniqueKeysWithValues: l.map { ($0.path, $0) }))
+check(again?.list == Mix.favourites, "Still linked after the app is closed")
+struct OldSaved: Codable { var queue: [String]; var original: [String]? }
+check(try PropertyListDecoder().decode(Lineup.Saved.self, from: PropertyListEncoder().encode(OldSaved(queue: ["a"], original: nil))).list == nil, "A queue saved by an older version still opens")
+
 // Crossfade
 let one = track("A/X/1.mp3"), two = track("A/X/2.mp3"), other = track("A/Y/1.mp3")
 check(!Blend.suits(one, two, shuffled: false, noGap: true) && Blend.suits(one, other, shuffled: false, noGap: true)

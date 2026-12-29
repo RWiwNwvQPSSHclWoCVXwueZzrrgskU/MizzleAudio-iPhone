@@ -123,6 +123,10 @@ struct Home: View {
         .tint(look.accent)
         .onAppear {
             player.played = { [weak library = library] in library?.played($0) }
+            library.listChanged = { [weak library = library, weak player = player] id, old, new in
+                guard let library else { return }
+                player?.listChanged(id, from: old, to: new.compactMap { library.catalogue.byPath[$0] })
+            }
             library.start()
         }
         .onReceive(player.$cover) { look.take($0) }
@@ -405,7 +409,7 @@ struct Options: View {
             Section("Adding to a playlist") {
                 explain("text.badge.plus", "From the player", "Tap this button to put the song that’s playing in a playlist, or start a new one.")
                 explain("hand.draw", "From a list of songs", "Swipe a song to the right. The ••• menu also offers the playlist you used last.")
-                explain("square.stack", "A whole album", "Open the album and tap Add album to playlist, or hold down its cover.")
+                explain("square.stack", "A whole album", "Open the album and tap Add to playlist, or hold down its cover.")
             }
             Section("About this library") {
                 Text("Search matches folders and file names. In album title view it also matches album and artist tags.")
@@ -427,7 +431,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.5.5")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.6.0")
             }
     }
 }

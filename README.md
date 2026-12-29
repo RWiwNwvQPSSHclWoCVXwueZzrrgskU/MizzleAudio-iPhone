@@ -2,7 +2,7 @@
 
 A music player for your own files. It plays them right where they are on your iPhone, with no account, no ads and no tracking.
 
-Version 0.5.5, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
+Version 0.6.0, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
 
 ## What it does
 
@@ -15,7 +15,7 @@ Version 0.5.5, for iOS 17 or later. Free and open source. There is a [Mac versio
 - Midnight, for late listening: deep bass and bright treble, with quiet parts brought up and loud parts held back. Your usual sound comes back when you switch it off.
 - On an open iPhone Duo, the library and player sit side by side and can swap sides. Or fill the screen with all your album covers, or with the one that's playing.
 - Six skins. Cover takes its colours from the album that is playing.
-- Playlists you can add to from the player or with a swipe, search and put in order, favourites, play next, shuffle and repeat. Recently played and Most played fill themselves in, and Surprise me picks an album.
+- Playlists you can add to from the player or with a swipe, search and put in order, even while they're playing, favourites, play next, shuffle and repeat. Recently played and Most played fill themselves in, and Surprise me picks an album.
 - Crossfade between songs, except on albums playing in order.
 - A sleep timer that fades out, or stops after the current song.
 - Picks up where you left off, and remembers your place in every recording over 20 minutes.

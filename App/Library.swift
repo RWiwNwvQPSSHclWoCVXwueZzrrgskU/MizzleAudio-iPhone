@@ -454,6 +454,8 @@ final class Library: ObservableObject {
     @Published private(set) var lists: [Mix] = []
     @Published private(set) var plays = Plays()
     @Published var problem: String?
+    /// Told when a playlist changes: which one, what was in it, and what is now.
+    var listChanged: ((UUID, [String], [String]) -> Void)?
     private var work: Task<Void,Never>?
     private var operation = UUID()
     private var began = false
@@ -756,8 +758,10 @@ final class Library: ObservableObject {
 
     func star(_ t: Track) {
         guard let root else { return }
+        let before = favourites.sorted()
         if !favourites.insert(t.path).inserted { favourites.remove(t.path) }
         defaults.set(Array(favourites), forKey: "stars-"+root.key)
+        listChanged?(Mix.favourites, before, favourites.sorted())
     }
     private func persist() {
         guard let root else { return }
@@ -787,19 +791,22 @@ final class Library: ObservableObject {
     }
     func move(_ visible: [String], from: IndexSet, to: Int, in id: UUID) {
         guard let i = lists.firstIndex(where: { $0.id == id }) else { return }
-        lists[i].move(visible, from: from, to: to)
-        persist()
+        change(i) { $0.move(visible, from: from, to: to) }
     }
     func drop(_ paths: [String], from id: UUID) {
         guard let i = lists.firstIndex(where: { $0.id == id }) else { return }
-        lists[i].paths.removeAll { paths.contains($0) }
-        persist()
+        change(i) { list in list.paths.removeAll { paths.contains($0) } }
     }
     func removeList(_ index: IndexSet) { lists.remove(atOffsets: index); persist() }
     func toggle(_ songs: [Track], in id: UUID) {
         guard let i = lists.firstIndex(where: { $0.id == id }) else { return }
-        lists[i].toggle(songs.map(\.path))
         lastList = id
+        change(i) { $0.toggle(songs.map(\.path)) }
+    }
+    private func change(_ i: Int, _ edit: (inout Mix) -> Void) {
+        let before = lists[i].paths
+        edit(&lists[i])
         persist()
+        if lists[i].paths != before { listChanged?(lists[i].id, before, lists[i].paths) }
     }
 }

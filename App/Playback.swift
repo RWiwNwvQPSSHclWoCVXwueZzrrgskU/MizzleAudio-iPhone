@@ -335,11 +335,12 @@ final class Player: NSObject, ObservableObject {
         center.addObserver(self, selector: #selector(resetAudio(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
     }
 
-    func play(_ songs: [Track], start: Track? = nil, root: MusicRoot?, stamp: Date?, shuffle: Bool = false) {
+    func play(_ songs: [Track], start: Track? = nil, root: MusicRoot?, stamp: Date?, shuffle: Bool = false, list: UUID? = nil) {
         guard let root, !songs.isEmpty else { return }
         self.root = root
         self.stamp = stamp ?? Date()
         lineup = Lineup(songs, start: start, shuffle: shuffle)
+        lineup.list = list
         saveQueue()
         select(lineup.index)
     }
@@ -356,6 +357,12 @@ final class Player: NSObject, ObservableObject {
     func addToEnd(_ songs: [Track], root: MusicRoot?, stamp: Date?) {
         guard track != nil else { play(songs, root: root, stamp: stamp); return }
         lineup.append(songs)
+        queueChanged()
+    }
+    /// The playlist that's playing was changed, so what's still to come changes with it.
+    func listChanged(_ id: UUID, from old: [String], to new: [Track]) {
+        guard track != nil, lineup.list == id else { return }
+        lineup.follow(from: old, to: new)
         queueChanged()
     }
     func remove(at position: Int) {

@@ -379,6 +379,10 @@ struct SongRow: View {
     @EnvironmentObject private var stage: Stage
     let song: Track
     let songs: [Track]
+    /// The playlist these are from, when all of it is showing.
+    var list: UUID? = nil
+    /// Shown in Most played.
+    var plays: Int? = nil
     private var albumName: String {
         guard let tag = library.titles?.byPath[song.path] else { return song.album }
         return TitleIndex.displayTitle(tag.title)
@@ -388,7 +392,7 @@ struct SongRow: View {
     @EnvironmentObject private var player: Player
     var body: some View {
         HStack {
-            Button { player.play(songs,start:song,root:library.root,stamp:library.date) } label: {
+            Button { player.play(songs,start:song,root:library.root,stamp:library.date,list:list) } label: {
                 HStack(spacing:12) {
                     Image(systemName: player.track?.id == song.id ? "waveform" : "music.note")
                         .foregroundStyle(player.track?.id == song.id ? look.accent : Color.secondary).frame(width:20)
@@ -397,6 +401,10 @@ struct SongRow: View {
                         Text("\(albumName)  ·  \(song.format)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer()
+                    if let plays {
+                        Text(plays == 1 ? "1 play" : "\(plays.formatted()) plays").font(.caption.monospacedDigit())
+                            .foregroundStyle(look.accent).lineLimit(1).fixedSize()
+                    }
                     if library.favourites.contains(song.path) { Image(systemName:"heart.fill").foregroundStyle(look.accent).font(.caption) }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
@@ -411,8 +419,10 @@ struct SongRow: View {
 
 struct TrackList: View {
     let songs: [Track]
+    var list: UUID? = nil
+    var counts: [String: Int] = [:]
     var body: some View {
-        List(songs) { song in SongRow(song:song,songs:songs).listRowBackground(Color.clear) }
+        List(songs) { song in SongRow(song:song,songs:songs,list:list,plays:counts[song.path]).listRowBackground(Color.clear) }
             .listStyle(.plain)
     }
 }
@@ -423,22 +433,29 @@ struct AlbumView: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @Environment(\.dismiss) private var dismiss
+    @State private var upNext = false
     var body: some View {
         List {
             VStack(spacing:12) {
                 Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).frame(maxWidth:220).shadow(radius:12)
                 Text(album.title).font(.title2.bold()).multilineTextAlignment(.center)
                 if !album.artist.isEmpty { Text(album.artist).foregroundStyle(.secondary) }
-                HStack {
+                HStack(spacing:10) {
                     Button { play(false) } label: { Label("Play",systemImage:"play.fill").frame(maxWidth:.infinity) }
                     Button { play(true) } label: { Label("Shuffle",systemImage:"shuffle").frame(maxWidth:.infinity) }
                 }.controlSize(.large).buttonStyle(.bordered)
-                Button { stage.adding = Adding(songs:album.songs,name:album.title) } label: {
-                    Label("Add album to playlist",systemImage:"text.badge.plus").frame(maxWidth:.infinity)
-                }.controlSize(.large).buttonStyle(.bordered)
+                HStack(spacing:10) {
+                    Button { stage.adding = Adding(songs:album.songs,name:album.title) } label: {
+                        Label("Add to playlist",systemImage:"text.badge.plus").font(.footnote.weight(.medium)).lineLimit(1).frame(maxWidth:.infinity).frame(height:20)
+                    }.accessibilityLabel("Add album to playlist")
+                    Button { upNext = true } label: {
+                        Label("Up next",systemImage:"list.bullet").font(.footnote.weight(.medium)).lineLimit(1).frame(maxWidth:.infinity).frame(height:20)
+                    }.disabled(player.track == nil)
+                }.controlSize(.small).buttonStyle(.bordered)
             }.frame(maxWidth:.infinity).padding(.vertical,12).listRowSeparator(.hidden).listRowBackground(Color.clear)
             ForEach(album.songs) { song in SongRow(song:song,songs:album.songs).listRowBackground(Color.clear) }
         }.listStyle(.plain).navigationBarTitleDisplayMode(.inline).skinned()
+        .sheet(isPresented:$upNext) { QueueView() }
         // On an open iPhone Duo, choosing a cover brings in the player. Going back to all the covers closes the album.
         .onAppear { if stage.spread == .albums { stage.show(.split) } }
         .onChange(of:stage.spread) { _, next in if next == .albums && stage.wide { dismiss() } }
@@ -533,6 +550,11 @@ struct MixView: View {
         }
     }
     private var needle: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+    /// Songs picked out by a search are played as they are. A whole playlist is followed as it changes.
+    private var following: UUID? {
+        guard needle.isEmpty else { return nil }
+        return kind == .favourites ? Mix.favourites : list?.id
+    }
     var body: some View {
         let paths = self.paths
         let all = paths.compactMap { library.catalogue.byPath[$0] }
@@ -545,12 +567,12 @@ struct MixView: View {
             else if songs.isEmpty { ContentUnavailableView.search(text:needle) }
             else if let list {
                 List {
-                    ForEach(songs) { song in SongRow(song:song,songs:songs).listRowBackground(Color.clear) }
+                    ForEach(songs) { song in SongRow(song:song,songs:songs,list:following).listRowBackground(Color.clear) }
                         .onMove(perform:needle.isEmpty ? { library.move(songs.map(\.path),from:$0,to:$1,in:list.id) } : nil)
                         .onDelete { places in library.drop(places.map { songs[$0].path },from:list.id) }
                 }.listStyle(.plain)
             }
-            else { TrackList(songs:songs) }
+            else { TrackList(songs:songs,list:following,counts:kind == .most ? library.plays.counts : [:]) }
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .navigationTitle(title)
@@ -558,7 +580,7 @@ struct MixView: View {
         .searchable(text:$query,prompt:"Search \(title)")
         .toolbar {
             ToolbarItem(placement:.topBarTrailing) {
-                Button { player.play(songs,root:library.root,stamp:library.date,shuffle:true) }
+                Button { player.play(songs,root:library.root,stamp:library.date,shuffle:true,list:following) }
                 label: { Label("Shuffle",systemImage:"shuffle") }.disabled(songs.isEmpty)
             }
             if list != nil && !songs.isEmpty && needle.isEmpty {

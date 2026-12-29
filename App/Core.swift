@@ -357,6 +357,8 @@ struct Lineup: Sendable {
     private(set) var original: [Track] = []
     var index = 0
     private(set) var shuffled = false
+    /// The playlist this came from. Changes to it carry through to what's still to play.
+    var list: UUID?
 
     init() {}
     init(_ songs: [Track], start: Track?, shuffle: Bool) {
@@ -390,6 +392,30 @@ struct Lineup: Sendable {
         queue += songs
         original += songs
     }
+    /// The playlist has changed since it was started. Songs added to it join the end, or anywhere still to come when
+    /// shuffled. Songs taken out of it aren't played, and a new order is followed. Songs added by Play next stay.
+    mutating func follow(from old: [String], to new: [Track]) {
+        guard let now = current else { return }
+        let before = Set(old), after = Set(new.map(\.id))
+        func gone(_ song: Track) -> Bool { before.contains(song.id) && !after.contains(song.id) }
+        let common = new.filter { before.contains($0.id) }.map(\.id)
+        if !shuffled, common != old.filter({ after.contains($0) }), let spot = new.firstIndex(where: { $0.id == now.id }) {
+            let extras = queue[(index + 1)...].filter { !before.contains($0.id) && !after.contains($0.id) }
+            queue = new[...spot] + extras + new[(spot + 1)...]
+            original = queue
+            index = spot
+            return
+        }
+        var coming = queue[(index + 1)...].filter { !gone($0) }
+        let waiting = Set(coming.map(\.id))
+        let added = new.filter { !before.contains($0.id) && !waiting.contains($0.id) && $0.id != now.id }
+        original.removeAll { gone($0) && $0.id != now.id }
+        original += added
+        if shuffled { for song in added { coming.insert(song, at: Int.random(in: coming.startIndex...coming.endIndex)) } }
+        else { coming += added }
+        queue = queue[...index] + coming
+        if !shuffled { original = queue }
+    }
     /// Takes out every song that `gone` picks. The song playing now must not be one of them.
     mutating func drop(_ gone: (Track) -> Bool) {
         guard let now = current, !gone(now) else { return }
@@ -408,6 +434,7 @@ struct Lineup: Sendable {
     struct Saved: Codable, Sendable {
         var queue: [String]
         var original: [String]?
+        var list: UUID?
     }
     struct Place: Codable, Sendable {
         var key: String
@@ -416,7 +443,7 @@ struct Lineup: Sendable {
         var seconds: Double
         var duration: Double
     }
-    var saved: Saved { Saved(queue: queue.map(\.path), original: shuffled ? original.map(\.path) : nil) }
+    var saved: Saved { Saved(queue: queue.map(\.path), original: shuffled ? original.map(\.path) : nil, list: list) }
 
     /// Rebuilds the queue from what was saved, leaving out songs that have gone. nil when the song itself has.
     init?(_ saved: Saved, place: Place, songs: [String: Track]) {
@@ -428,6 +455,7 @@ struct Lineup: Sendable {
         index = saved.queue[..<spot].reduce(0) { $0 + (songs[$1] == nil ? 0 : 1) }
         queue = saved.queue.compactMap { songs[$0] }
         shuffled = saved.original != nil
+        list = saved.list
         original = saved.original?.compactMap { songs[$0] } ?? queue
     }
 }
@@ -706,6 +734,8 @@ struct Mix: Identifiable, Codable, Sendable {
     var id = UUID()
     var name: String
     var paths: [String] = []
+    /// Favourites aren't a playlist you made, but what's playing can follow them the same way.
+    static let favourites = UUID(uuidString: "00000000-0000-0000-0000-00000000F0F0")!
 
     func holds(_ songs: [String]) -> Bool { !songs.isEmpty && Set(paths).isSuperset(of: songs) }
     /// Adds the songs that aren't there yet, or takes them all out when every one of them is.
