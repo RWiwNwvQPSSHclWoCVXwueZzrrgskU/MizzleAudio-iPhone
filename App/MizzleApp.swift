@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 final class Stage: ObservableObject {
     @Published var room = Room()
     @Published var tall = true
+    /// Songs to put in a playlist. Home shows the list to choose from.
+    @Published var adding: Adding?
     @Published private(set) var spread = Spread(rawValue: UserDefaults.standard.string(forKey: "spread") ?? "") ?? .split
     @Published var playerOnLeft = UserDefaults.standard.bool(forKey: "playerOnLeft") {
         didSet { UserDefaults.standard.set(playerOnLeft, forKey: "playerOnLeft") }
@@ -136,6 +138,7 @@ struct Home: View {
             do { if let url = try result.get().first { library.add(url) } }
             catch { message = error.localizedDescription }
         }
+        .sheet(item:$stage.adding) { PlaylistPicker(adding:$0) }
         .sheet(isPresented:$full) { PlayingView().presentationDragIndicator(.visible) }
         .onReceive(library.$problem) { if let value = $0 { message = value } }
         .onReceive(player.$error) { if let value = $0 { message = value } }
@@ -399,6 +402,11 @@ struct Options: View {
                 explain("shuffle", "Shuffle, in the player", "Mixes up the songs that are lined up. It’s red when it’s on. Tap it again to go back to their usual order.")
                 explain("repeat", "Repeat, in the player", "Tap once to repeat everything that’s lined up, and again to repeat just this song, which shows a small 1. A third tap turns it off. It’s red when it’s on.")
             }
+            Section("Adding to a playlist") {
+                explain("text.badge.plus", "From the player", "Tap this button to put the song that’s playing in a playlist, or start a new one.")
+                explain("hand.draw", "From a list of songs", "Swipe a song to the right. The ••• menu also offers the playlist you used last.")
+                explain("square.stack", "A whole album", "Open the album and tap Add album to playlist, or hold down its cover.")
+            }
             Section("About this library") {
                 Text("Search matches folders and file names. In album title view it also matches album and artist tags.")
                 Text("Rescan after adding or moving music. Newest goes by each file’s date. Playlists and favourites go by where each song is, so moving or renaming files takes them out.")
@@ -419,7 +427,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.5.4")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.5.5")
             }
     }
 }

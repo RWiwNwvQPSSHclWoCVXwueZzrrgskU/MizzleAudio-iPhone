@@ -25,6 +25,7 @@ struct Sleeve: View {
 }
 
 struct AlbumTile: View {
+    @EnvironmentObject private var stage: Stage
     let album: Album
     var across = 2
     private var small: Bool { across == 3 }
@@ -63,6 +64,7 @@ struct AlbumTile: View {
             Button { player.addToEnd(album.songs,root:library.root,stamp:library.date) } label: {
                 Label("Add to end of queue",systemImage:"text.line.last.and.arrowtriangle.forward")
             }
+            Button { stage.adding = Adding(songs:album.songs,name:album.title) } label: { Label("Add to playlist…",systemImage:"text.badge.plus") }
         }
     }
 }
@@ -294,6 +296,7 @@ struct Browser: View {
 
 struct SongMenu: View {
     let track: Track
+    @EnvironmentObject private var stage: Stage
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     var body: some View {
@@ -307,19 +310,73 @@ struct SongMenu: View {
         Button { library.star(track) } label: {
             Label(liked ? "Remove favourite" : "Favourite", systemImage:liked ? "heart.slash" : "heart")
         }
-        if !library.lists.isEmpty {
-            Menu("Playlists") {
-                ForEach(library.lists) { list in
-                    Button { library.toggle(track,in:list.id) } label: {
-                        Label(list.name,systemImage:list.paths.contains(track.path) ? "checkmark.circle.fill" : "plus.circle")
+        if let last = library.latest, !last.holds([track.path]) {
+            Button { library.toggle([track],in:last.id) } label: { Label("Add to “\(last.name)”",systemImage:"plus.circle") }
+        }
+        Button { stage.adding = Adding(songs:[track],name:track.title) } label: { Label("Add to playlist…",systemImage:"text.badge.plus") }
+    }
+}
+
+/// Songs waiting for a playlist to be chosen.
+struct Adding: Identifiable {
+    let id = UUID()
+    let songs: [Track]
+    let name: String
+}
+
+/// Every playlist with a tick beside it, and a box at the top for a new one.
+struct PlaylistPicker: View {
+    let adding: Adding
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var look: Look
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    private var empty: Bool { name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        TextField("New playlist",text:$name).submitLabel(.done).onSubmit { create() }
+                        Button("Create") { create() }.disabled(empty)
                     }
+                } header: {
+                    Text(adding.songs.count == 1 ? adding.name : "\(adding.name) · \(adding.songs.count) songs").lineLimit(1)
+                }.listRowBackground(look.surface)
+                if !library.lists.isEmpty {
+                    Section {
+                        ForEach(library.lists) { list in
+                            let on = list.holds(adding.songs.map(\.path))
+                            Button { library.toggle(adding.songs,in:list.id) } label: {
+                                HStack(spacing:12) {
+                                    Image(systemName:on ? "checkmark.circle.fill" : "circle").font(.title3)
+                                        .foregroundStyle(on ? look.accent : Color.secondary)
+                                    Text(list.name).foregroundStyle(.primary).lineLimit(1)
+                                    Spacer()
+                                    Text("\(list.paths.count)").foregroundStyle(.secondary)
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("\(list.name), \(on ? "added" : "not added")")
+                        }
+                    } footer: { Text("Tap a playlist to add, and tap it again to take out.") }
+                        .listRowBackground(look.surface)
                 }
             }
+            .navigationTitle("Add to playlist")
+            .navigationBarTitleDisplayMode(.inline)
+            .skinned()
+            .toolbar { ToolbarItem(placement:.topBarTrailing) { Button("Done") { dismiss() } } }
         }
+        .tint(look.accent)
+    }
+    private func create() {
+        guard !empty else { return }
+        library.addList(name,songs:adding.songs)
+        dismiss()
     }
 }
 
 struct SongRow: View {
+    @EnvironmentObject private var stage: Stage
     let song: Track
     let songs: [Track]
     private var albumName: String {
@@ -345,6 +402,9 @@ struct SongRow: View {
             }.buttonStyle(.plain)
             Menu { SongMenu(track:song) } label: { Image(systemName:"ellipsis").frame(width:38,height:44) }
                 .accessibilityLabel("Options for \(song.title)")
+        }
+        .swipeActions(edge:.leading,allowsFullSwipe:true) {
+            Button { stage.adding = Adding(songs:[song],name:song.title) } label: { Label("Playlist",systemImage:"text.badge.plus") }.tint(.blue)
         }
     }
 }
@@ -372,6 +432,9 @@ struct AlbumView: View {
                 HStack {
                     Button { play(false) } label: { Label("Play",systemImage:"play.fill").frame(maxWidth:.infinity) }
                     Button { play(true) } label: { Label("Shuffle",systemImage:"shuffle").frame(maxWidth:.infinity) }
+                }.controlSize(.large).buttonStyle(.bordered)
+                Button { stage.adding = Adding(songs:album.songs,name:album.title) } label: {
+                    Label("Add album to playlist",systemImage:"text.badge.plus").frame(maxWidth:.infinity)
                 }.controlSize(.large).buttonStyle(.bordered)
             }.frame(maxWidth:.infinity).padding(.vertical,12).listRowSeparator(.hidden).listRowBackground(Color.clear)
             ForEach(album.songs) { song in SongRow(song:song,songs:album.songs).listRowBackground(Color.clear) }
@@ -424,7 +487,7 @@ struct Collections: View {
                     NavigationLink { MixView(kind:.list(list.id)) } label: { Label(list.name,systemImage:"music.note.list") }
                 }.onDelete { library.removeList($0) }
                 Button { name = ""; adding = true } label: { Label("New playlist",systemImage:"plus.circle.fill") }
-            } footer: { Text("Use ••• beside a song to add it to a playlist. Swipe left to delete a playlist. Songs stay in your music folder.") }
+            } footer: { Text("To add a song, swipe it to the right, or tap the playlist button in the player. Swipe a playlist left to delete it. Songs stay in your music folder.") }
                 .listRowBackground(look.surface)
         }
     }

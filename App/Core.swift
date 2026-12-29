@@ -707,6 +707,16 @@ struct Mix: Identifiable, Codable, Sendable {
     var name: String
     var paths: [String] = []
 
+    func holds(_ songs: [String]) -> Bool { !songs.isEmpty && Set(paths).isSuperset(of: songs) }
+    /// Adds the songs that aren't there yet, or takes them all out when every one of them is.
+    mutating func toggle(_ songs: [String]) {
+        if holds(songs) { let gone = Set(songs); paths.removeAll { gone.contains($0) } }
+        else { add(songs) }
+    }
+    mutating func add(_ songs: [String]) {
+        var here = Set(paths)
+        for song in songs where here.insert(song).inserted { paths.append(song) }
+    }
     /// Moves songs within the ones on screen. Songs that can't be shown just now keep their places.
     mutating func move(_ visible: [String], from: IndexSet, to: Int) {
         let moving = from.filter { visible.indices.contains($0) }.map { visible[$0] }

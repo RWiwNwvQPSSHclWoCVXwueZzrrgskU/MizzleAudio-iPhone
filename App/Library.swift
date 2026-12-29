@@ -763,10 +763,22 @@ final class Library: ObservableObject {
         guard let root else { return }
         defaults.set(try? JSONEncoder().encode(lists), forKey: "lists-"+root.key)
     }
-    func addList(_ name: String) {
+    /// Makes a playlist, with songs already in it when it's made from a song.
+    func addList(_ name: String, songs: [Track] = []) {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty { lists.append(Mix(name: title)); persist() }
+        guard !title.isEmpty else { return }
+        var list = Mix(name: title)
+        list.add(songs.map(\.path))
+        lists.append(list)
+        if !songs.isEmpty { lastList = list.id }
+        persist()
     }
+    /// The playlist added to most recently, offered first next time.
+    private var lastList: UUID? {
+        get { defaults.string(forKey: "lastList").flatMap { UUID(uuidString: $0) } }
+        set { defaults.set(newValue?.uuidString, forKey: "lastList") }
+    }
+    var latest: Mix? { lastList.flatMap { id in lists.first { $0.id == id } } }
     /// Called once enough of a song has been heard.
     func played(_ track: Track) {
         guard let root else { return }
@@ -784,10 +796,10 @@ final class Library: ObservableObject {
         persist()
     }
     func removeList(_ index: IndexSet) { lists.remove(atOffsets: index); persist() }
-    func toggle(_ song: Track, in id: UUID) {
+    func toggle(_ songs: [Track], in id: UUID) {
         guard let i = lists.firstIndex(where: { $0.id == id }) else { return }
-        if lists[i].paths.contains(song.path) { lists[i].paths.removeAll { $0 == song.path } }
-        else { lists[i].paths.append(song.path) }
+        lists[i].toggle(songs.map(\.path))
+        lastList = id
         persist()
     }
 }

@@ -202,6 +202,16 @@ check(mix.paths == ["b", "gone", "c", "d", "a"], "Drag two to the end")
 mix.move(["b", "c", "d", "a"], from: IndexSet([1]), to: 2)
 check(mix.paths == ["b", "gone", "c", "d", "a"], "Dropping it where it was changes nothing")
 
+// Adding to a playlist
+var picks = Mix(name: "P")
+picks.toggle(["a"])
+picks.toggle(["a", "b", "c"])
+check(picks.paths == ["a", "b", "c"] && picks.holds(["a", "c"]) && !picks.holds(["a", "z"]) && !picks.holds([]), "Adding an album skips the songs already there")
+picks.toggle(["b", "a"])
+check(picks.paths == ["c"], "Tapping again takes them out")
+picks.add(["c", "d", "d"])
+check(picks.paths == ["c", "d"], "A song is never added twice")
+
 // Crossfade
 let one = track("A/X/1.mp3"), two = track("A/X/2.mp3"), other = track("A/Y/1.mp3")
 check(!Blend.suits(one, two, shuffled: false, noGap: true) && Blend.suits(one, other, shuffled: false, noGap: true)

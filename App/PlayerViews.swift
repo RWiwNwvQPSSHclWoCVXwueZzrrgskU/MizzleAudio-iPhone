@@ -123,6 +123,7 @@ struct PlayingView: View {
     @EnvironmentObject private var stage: Stage
     @Environment(\.dismiss) private var dismiss
     @State private var queueVisible = false
+    @State private var adding: Adding?
     var body: some View {
         GeometryReader { geo in
             if player.track == nil && place != .sheet { nothing }
@@ -159,6 +160,7 @@ struct PlayingView: View {
         }
         .tint(look.accent)
         .sheet(isPresented:$queueVisible) { QueueView() }
+        .sheet(item:$adding) { PlaylistPicker(adding:$0) }
         .onChange(of:player.error) { _, error in if error != nil && place == .sheet { dismiss() } }
     }
     private var nothing: some View {
@@ -223,7 +225,7 @@ struct PlayingView: View {
         HStack {
             RoutePicker(accent:look.accent).frame(width:44,height:44)
             Spacer()
-            Text(player.format).font(.caption.monospaced()).foregroundStyle(.secondary)
+            Text(player.format).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6)
             Spacer()
             Button { player.midnight.toggle() } label: {
                 Image(systemName:player.midnight ? "moon.stars.fill" : "moon.stars").font(.title2).frame(width:44,height:44)
@@ -231,6 +233,9 @@ struct PlayingView: View {
             }.accessibilityLabel(player.midnight ? "Midnight on" : "Midnight off")
             sleepMenu
             if let current = player.track {
+                Button { adding = Adding(songs:[current],name:player.title) } label: {
+                    Image(systemName:"text.badge.plus").font(.title2).frame(width:44,height:44).foregroundStyle(.secondary)
+                }.accessibilityLabel("Add to playlist")
                 Button { library.star(current) } label: {
                     Image(systemName:library.favourites.contains(current.path) ? "heart.fill" : "heart")
                         .font(.title2).frame(width:44,height:44)
