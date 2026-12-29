@@ -94,7 +94,8 @@ private final class Graph {
         origin = -first
         let bands = low.bands + high.bands
         fader = Fader { [engine, low] now in
-            engine.mainMixerNode.outputVolume = now.level * now.dim
+            // Curved, so that two songs crossing over stay as loud together as one.
+            engine.mainMixerNode.outputVolume = sin(now.level * .pi / 2) * now.dim
             low.globalGain = now.preamp
             for (i, band) in bands.enumerated() {
                 band.gain = now.gains[i]
@@ -133,11 +134,11 @@ private final class Graph {
         }
         fader.tone(gains, preamp: sound.enabled ? sound.preamp : 0, atOnce: atOnce)
     }
-    func begin(ended: @escaping @MainActor () -> Void) {
+    func begin(over fade: Double? = nil, ended: @escaping @MainActor () -> Void) {
         schedule(files[0], from: startFrame, ended: ended)
         source.play()
         // From the top a song keeps its first beat. Partway through it needs a softer start.
-        fader.rise(over: startFrame == 0 ? 0.01 : 0.12)
+        fader.rise(over: fade ?? (startFrame == 0 ? 0.01 : 0.12))
     }
     /// Whether this player can go straight on to another file without restarting the sound hardware.
     func suits(_ file: AVAudioFile, midnight: Bool) -> Bool {
@@ -157,8 +158,8 @@ private final class Graph {
         await withCheckedContinuation { waiting in fader.hush { waiting.resume() } }
     }
     /// Fades out, then stops.
-    func close(then done: (@MainActor () -> Void)? = nil) {
-        fader.hush {
+    func close(over seconds: Double = 0.12, then done: (@MainActor () -> Void)? = nil) {
+        fader.hush(over: seconds) {
             DispatchQueue.main.async {
                 self.stop()
                 done?()
@@ -225,6 +226,14 @@ final class Player: NSObject, ObservableObject {
     @Published var noGap = (UserDefaults.standard.object(forKey: "noGap") as? Bool) ?? true {
         didSet { UserDefaults.standard.set(noGap, forKey: "noGap"); recheck() }
     }
+    /// Seconds for one song to fade into the next. 0 is off.
+    @Published var crossfade = UserDefaults.standard.double(forKey: "crossfade") {
+        didSet { UserDefaults.standard.set(crossfade, forKey: "crossfade"); recheck() }
+    }
+    /// Where a long recording carried on from, until it's moved or another song starts.
+    @Published private(set) var continued: Double?
+    /// Told about each song once enough of it has been heard.
+    var played: ((Track) -> Void)?
     @Published private(set) var sleepAt: Date?
     @Published private(set) var sleepAfterSong = false
     /// Midnight has its own bass, treble and preamp. Turning it off brings the usual ones back.
@@ -232,6 +241,7 @@ final class Player: NSObject, ObservableObject {
         didSet {
             guard midnight != oldValue else { return }
             UserDefaults.standard.set(midnight, forKey: "midnight")
+            keepSound()
             // Fades out, changes over, and carries on from the same moment.
             if playing || loading { start(at: graph?.time().map { min($0, duration) } ?? clock.seconds) }
         }
@@ -240,6 +250,7 @@ final class Player: NSObject, ObservableObject {
         didSet {
             graph?.apply(heard)
             UserDefaults.standard.set(try? JSONEncoder().encode(night), forKey: "nightTone")
+            keepSound()
         }
     }
     private var heard: Sound { midnight ? night : sound }
@@ -252,14 +263,40 @@ final class Player: NSObject, ObservableObject {
         didSet {
             graph?.apply(heard)
             UserDefaults.standard.set(try? JSONEncoder().encode(sound), forKey: "tone")
+            keepSound()
         }
     }
+    /// Headphones, car and speaker each keep their own equaliser and Midnight.
+    @Published var perOutput = (UserDefaults.standard.object(forKey: "perOutput") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(perOutput, forKey: "perOutput"); keepSound() }
+    }
+    @Published private(set) var outputName = ""
+    private var outputKey = ""
+    private var outputs: [String: OutputSound] = [:]
+    private var switching = false
     let clock = PlayClock()
-    private var root: MusicRoot?
+    private var root: MusicRoot? {
+        didSet {
+            guard let root, root.key != oldValue?.key else { return }
+            spots = UserDefaults.standard.data(forKey: "spots-" + root.key).flatMap { try? JSONDecoder().decode(Spots.self, from: $0) } ?? Spots()
+        }
+    }
+    private var spots = Spots()
+    private var listened = 0.0
+    private var counted = false
     private var stamp = Date()
     private var graph: Graph?
     // Faded out between songs, ready to be used again.
     private var resting: Graph?
+    // Still fading out while the next song plays.
+    private var leaving: Graph?
+    private struct Ready {
+        let track: Track
+        let file: AVAudioFile
+    }
+    private var ready: Ready?
+    private var preparing: Task<Void,Never>?
+    private var blendFailed = false
     private var generation = 0
     private var metadata: Task<Void,Never>?
     private var opening: Task<Void,Never>?
@@ -288,7 +325,10 @@ final class Player: NSObject, ObservableObject {
            let saved = try? JSONDecoder().decode(Sound.self, from: data), saved.valid { sound = saved }
         if let data = UserDefaults.standard.data(forKey: "nightTone"),
            let saved = try? JSONDecoder().decode(Sound.self, from: data), saved.valid { night = saved }
+        if let data = UserDefaults.standard.data(forKey: "outputs"),
+           let saved = try? JSONDecoder().decode([String: OutputSound].self, from: data) { outputs = saved }
         configureCommands()
+        noteOutput()
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(interruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
         center.addObserver(self, selector: #selector(routeChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
@@ -331,12 +371,18 @@ final class Player: NSObject, ObservableObject {
     func select(_ position: Int) {
         guard root != nil, queue.indices.contains(position) else { return }
         show(position)
-        start(at: 0)
+        continued = spots.start(queue[position].path)
+        start(at: continued ?? 0)
     }
+    func fromStart() { seek(0) }
     /// Puts a song on screen without playing it.
     private func show(_ position: Int) {
         guard let root, queue.indices.contains(position) else { return }
         let current = queue[position]
+        noteSpot()
+        continued = nil
+        listened = 0
+        counted = false
         error = nil
         lineup.index = position
         // Songs from one folder nearly always share a cover, so leave it up instead of flashing.
@@ -373,8 +419,15 @@ final class Player: NSObject, ObservableObject {
             if let bytes = try? encoder.encode(lineup.saved) { try? bytes.write(to: file, options: .atomic) }
         }
     }
+    private func noteSpot() {
+        guard let root, let track, duration >= Spots.long else { return }
+        let before = spots
+        spots.note(track.path, seconds: clock.seconds, duration: duration)
+        if spots != before { UserDefaults.standard.set(try? JSONEncoder().encode(spots), forKey: "spots-" + root.key) }
+    }
     func savePlace() {
         guard let root, let track else { return }
+        noteSpot()
         placeSaved = Date()
         let place = Lineup.Place(key: root.key, path: track.path, index: index, seconds: clock.seconds, duration: duration)
         UserDefaults.standard.set(try? JSONEncoder().encode(place), forKey: "place-" + root.key)
@@ -409,11 +462,74 @@ final class Player: NSObject, ObservableObject {
     private var upcoming: Track? {
         guard noGap, !sleepAfterSong,
               let next = repeatMode.index(after: index, count: queue.count, natural: true) else { return nil }
+        // A long set that carries on partway through, or a song that fades in, can't be joined on here.
+        guard blending == nil, spots.start(queue[next].path) == nil else { return nil }
         return queue[next]
+    }
+
+    // MARK: Crossfade
+
+    /// The song that should fade in over the end of this one, if any.
+    private var blending: Track? {
+        guard Blend.fits(duration, crossfade), !blendFailed, !sleepAfterSong, repeatMode != .one, let track,
+              let next = repeatMode.index(after: index, count: queue.count, natural: true), next != index,
+              Blend.suits(track, queue[next], shuffled: shuffled, noGap: noGap) else { return nil }
+        return queue[next]
+    }
+    /// Opens the next song early, so it can start at the right moment.
+    private func prepare() {
+        guard ready == nil, preparing == nil, let next = blending, let root else { return }
+        let ticket = generation
+        preparing = Task { [weak self] in
+            let file = try? await Task.detached(priority: .userInitiated) { try coordinatedFile(next, root) }.value
+            guard let self, !Task.isCancelled, self.generation == ticket, self.playing else { return }
+            self.preparing = nil
+            if let file, Blend.fits(Double(file.length) / file.processingFormat.sampleRate, self.crossfade) {
+                self.ready = Ready(track: next, file: file)
+            } else { self.blendFailed = true }
+        }
+    }
+    private func forgetBlend() {
+        preparing?.cancel()
+        preparing = nil
+        ready = nil
+        blendFailed = false
+    }
+    /// Both songs play for a few seconds, one fading out as the other fades in.
+    private func blend(_ next: Ready) {
+        guard let old = graph, blending?.id == next.track.id,
+              let position = repeatMode.index(after: index, count: queue.count, natural: true) else { forgetBlend(); return }
+        let from = spots.start(next.track.path)
+        // Less than the full fade when the bar was dragged close to the end.
+        let fade = min(crossfade, max(1, duration - clock.seconds))
+        guard let new = try? Graph(next.file, seconds: from ?? 0, sound: heard, midnight: midnight) else {
+            ready = nil
+            blendFailed = true
+            return
+        }
+        generation &+= 1
+        let ticket = generation
+        staging?.cancel()
+        staging = nil
+        stageFailed = false
+        forgetBlend()
+        leaving?.close()
+        leaving = old
+        graph = new
+        show(position)
+        continued = from
+        clock.seconds = from ?? 0
+        duration = Double(next.file.length) / new.rate
+        format = Self.describe(next.track, next.file)
+        new.begin(over: fade) { [weak self] in self?.finished(ticket) }
+        old.close(over: fade) { [weak self] in if self?.leaving === old { self?.leaving = nil } }
+        savePlace()
+        publish()
     }
     /// The song lined up may no longer be the right one after a change to the queue.
     private func recheck() {
         stageFailed = false
+        forgetBlend()
         if let staged {
             // It can't be taken back out of the player, so carry on from this spot without it.
             if staged.track.id != upcoming?.id, playing { start(at: graph?.time() ?? clock.seconds) }
@@ -498,6 +614,9 @@ final class Player: NSObject, ObservableObject {
         staging = nil
         staged = nil
         stageFailed = false
+        forgetBlend()
+        leaving?.close()
+        leaving = nil
         timer?.invalidate()
         timer = nil
         if let graph { resting?.close(); resting = graph }
@@ -531,11 +650,15 @@ final class Player: NSObject, ObservableObject {
     func startAgain() {
         clear()
         stopSleep()
+        outputs = [:]
+        perOutput = true
         midnight = false
         night = .midnight
         sound = Sound()
         repeatMode = .off
         noGap = true
+        crossfade = 0
+        spots = Spots()
     }
     private func start(at seconds: Double) {
         guard let track, let root else { return }
@@ -599,13 +722,23 @@ final class Player: NSObject, ObservableObject {
             pause()
             return
         }
-        if let seconds = graph.time(), seconds.isFinite { clock.seconds = min(seconds,duration) }
-        if duration - clock.seconds < 20 { stage() }
+        if let seconds = graph.time(), seconds.isFinite {
+            let step = seconds - clock.seconds
+            if step > 0, step < 2 { listened += step }
+            clock.seconds = min(seconds,duration)
+        }
+        if !counted, duration > 0, listened >= min(30,duration/2), let track { counted = true; played?(track) }
+        let left = duration - clock.seconds
+        if left < 20 + crossfade {
+            prepare()
+            if left < 20 { stage() }
+        }
+        if let ready, left <= crossfade { blend(ready); return }
         if Date().timeIntervalSince(placeSaved) > 10 { savePlace() }
         if let sleepAt {
             let left = sleepAt.timeIntervalSinceNow
             if left <= 0 { self.sleepAt = nil; pause() }
-            else if left < 12 { graph.volume(Float(left / 12)) }
+            else if left < 12 { graph.volume(Float(left / 12)); leaving?.volume(Float(left / 12)) }
         }
     }
     func toggle() { if playing || loading { pause() } else { resume() } }
@@ -628,6 +761,7 @@ final class Player: NSObject, ObservableObject {
     func seek(_ seconds: Double) {
         guard duration > 0, seconds.isFinite else { return }
         let target = min(max(0,seconds),max(0,duration-0.05))
+        continued = nil
         if playing || loading { start(at: target) } else { clock.seconds = target; savePlace(); publish() }
     }
     func previous() {
@@ -692,9 +826,35 @@ final class Player: NSObject, ObservableObject {
     }
     @objc private nonisolated func routeChange(_ note: Notification) {
         let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-        if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-            Task { @MainActor in self.pause() }
+        Task { @MainActor in
+            if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { self.pause() }
+            self.noteOutput()
         }
+    }
+
+    // MARK: A sound for each output
+
+    private func noteOutput() {
+        guard let port = session.currentRoute.outputs.first else { return }
+        let key = OutputSound.key(type: port.portType.rawValue, uid: port.uid)
+        guard key != outputKey else { return }
+        outputKey = key
+        outputName = key == "phone" ? "iPhone speaker" : port.portName
+        guard perOutput else { return }
+        // Something new starts with the sound you have now.
+        guard let saved = outputs[key], saved.valid else { keepSound(); return }
+        switching = true
+        sound = saved.sound
+        night = saved.night
+        midnight = saved.midnight
+        switching = false
+    }
+    private func keepSound() {
+        guard perOutput, !switching, !outputKey.isEmpty else { return }
+        let now = OutputSound(sound: sound, night: night, midnight: midnight)
+        guard outputs[outputKey] != now else { return }
+        outputs[outputKey] = now
+        UserDefaults.standard.set(try? JSONEncoder().encode(outputs), forKey: "outputs")
     }
     @objc private nonisolated func resetAudio(_ note: Notification) {
         Task { @MainActor in self.interrupted = false; self.pause() }

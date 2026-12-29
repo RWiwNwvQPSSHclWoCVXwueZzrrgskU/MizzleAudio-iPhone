@@ -646,10 +646,10 @@ final class Fader: @unchecked Sendable {
         }
     }
     /// Fades to silence. `done` is always called, even when a new song takes over first.
-    func hush(_ done: (() -> Void)? = nil) {
+    func hush(over seconds: Double = 0.12, _ done: (() -> Void)? = nil) {
         Self.queue.async { [self] in
             goal.level = 0
-            pace = Float(Self.tick / 0.12)
+            pace = Float(Self.tick / max(Self.tick, seconds))
             if let done { waiting.append(done) }
             if now.level == 0 { settle() } else { run() }
         }
@@ -706,6 +706,84 @@ struct Mix: Identifiable, Codable, Sendable {
     var id = UUID()
     var name: String
     var paths: [String] = []
+
+    /// Moves songs within the ones on screen. Songs that can't be shown just now keep their places.
+    mutating func move(_ visible: [String], from: IndexSet, to: Int) {
+        let moving = from.filter { visible.indices.contains($0) }.map { visible[$0] }
+        let before = visible.indices.filter { $0 < to && !from.contains($0) }.map { visible[$0] }
+        let after = visible.indices.filter { $0 >= to && !from.contains($0) }.map { visible[$0] }
+        var next = (before + moving + after).makeIterator()
+        let shown = Set(visible)
+        paths = paths.map { shown.contains($0) ? (next.next() ?? $0) : $0 }
+    }
+}
+
+/// How far you got in each long recording. Ordinary songs always start at the beginning.
+struct Spots: Codable, Equatable, Sendable {
+    struct Spot: Codable, Equatable, Sendable { var seconds: Double; var date: Date }
+    static let long = 1200.0
+    static let most = 300
+    private(set) var at: [String: Spot] = [:]
+
+    mutating func note(_ path: String, seconds: Double, duration: Double, now: Date = Date()) {
+        guard duration >= Self.long, seconds.isFinite else { return }
+        // Barely started, or as good as finished.
+        guard seconds > 30, seconds < duration - 60 else { at[path] = nil; return }
+        at[path] = Spot(seconds: seconds, date: now)
+        if at.count > Self.most, let oldest = at.min(by: { $0.value.date < $1.value.date }) { at[oldest.key] = nil }
+    }
+    func start(_ path: String) -> Double? { at[path]?.seconds }
+}
+
+/// What's been played, for the lists that fill themselves in.
+struct Plays: Codable, Equatable, Sendable {
+    private(set) var counts: [String: Int] = [:]
+    private(set) var recent: [String] = []
+    static let shown = 100
+
+    mutating func add(_ path: String) {
+        counts[path, default: 0] += 1
+        recent.removeAll { $0 == path }
+        recent.insert(path, at: 0)
+        if recent.count > Self.shown { recent.removeLast(recent.count - Self.shown) }
+        if counts.count > 5000 {
+            let fresh = Set(recent)
+            for old in counts.filter({ !fresh.contains($0.key) }).sorted(by: { $0.value < $1.value }).prefix(500) { counts[old.key] = nil }
+        }
+    }
+    var most: [String] {
+        let place = Dictionary(uniqueKeysWithValues: recent.enumerated().map { ($1, $0) })
+        return Array(counts.sorted { a, b in
+            if a.value != b.value { return a.value > b.value }
+            let x = place[a.key] ?? Int.max, y = place[b.key] ?? Int.max
+            return x == y ? a.key < b.key : x < y
+        }.prefix(Self.shown).map(\.key))
+    }
+}
+
+enum Blend {
+    static let choices: [Double] = [0, 2, 4, 6, 8, 12]
+    /// An album playing in its own order runs straight on. Anything else can fade from one song to the next.
+    static func suits(_ now: Track, _ next: Track, shuffled: Bool, noGap: Bool) -> Bool {
+        !(noGap && !shuffled && now.folder == next.folder)
+    }
+    /// Too short to fade in and out of comfortably.
+    static func fits(_ duration: Double, _ fade: Double) -> Bool { fade > 0 && duration >= fade * 3 }
+}
+
+/// The sound chosen for one pair of headphones, car or speaker.
+struct OutputSound: Codable, Equatable, Sendable {
+    var sound: Sound
+    var night: Sound
+    var midnight: Bool
+    var valid: Bool { sound.valid && night.valid }
+
+    static func key(type: String, uid: String) -> String {
+        if type == "Speaker" || type == "Receiver" { return "phone" }
+        // Bluetooth adds an ending that differs between music and calls.
+        if uid.contains(":"), let dash = uid.firstIndex(of: "-") { return String(uid[..<dash]) }
+        return type + "|" + uid
+    }
 }
 
 enum RepeatMode: String, CaseIterable { case off, all, one
@@ -718,7 +796,7 @@ enum RepeatMode: String, CaseIterable { case off, all, one
     }
 }
 
-struct Sound: Codable, Equatable {
+struct Sound: Codable, Equatable, Sendable {
     var enabled = false
     var autoHeadroom = true
     var trim = 0.0
@@ -729,6 +807,21 @@ struct Sound: Codable, Equatable {
         let step = raw >= 1000 ? 100.0 : (raw >= 100 ? 5.0 : 1.0)
         return Float((raw / step).rounded() * step)
     }
+    /// To the nearest half, for the sliders and buttons.
+    static func half(_ value: Double, in range: ClosedRange<Double>) -> Double {
+        let near = (min(max(value, range.lowerBound), range.upperBound) * 2).rounded() / 2
+        return near == 0 ? 0 : near
+    }
+    /// A number typed in, such as 3, -4.5, +2,5 or "6 dB". Kept to one decimal place and to what's allowed.
+    static func typed(_ text: String, in range: ClosedRange<Double>) -> Double? {
+        let plain = text.lowercased().replacingOccurrences(of: "db", with: "").replacingOccurrences(of: ",", with: ".")
+            .replacingOccurrences(of: "\u{2212}", with: "-").replacingOccurrences(of: "\u{2013}", with: "-")
+            .filter { !$0.isWhitespace }
+        guard let value = Double(plain), value.isFinite else { return nil }
+        let near = (min(max(value, range.lowerBound), range.upperBound) * 10).rounded() / 10
+        return near == 0 ? 0 : near
+    }
+    static func text(_ value: Double) -> String { value == 0 ? "0.0" : String(format: "%+.1f", value) }
     var preamp: Float { Float(trim - (autoHeadroom ? peak : 0)) }
     /// The loudest point of the whole curve in dB. Bands sit close enough to add together, so this can be
     /// several dB more than the highest slider. Without room for it, loud music crackles.

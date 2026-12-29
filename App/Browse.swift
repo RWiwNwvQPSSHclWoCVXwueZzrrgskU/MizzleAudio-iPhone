@@ -26,18 +26,33 @@ struct Sleeve: View {
 
 struct AlbumTile: View {
     let album: Album
+    var across = 2
+    private var small: Bool { across == 3 }
+    private var count: String { album.songs.count == 1 ? "1 song" : "\(album.songs.count) songs" }
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     var body: some View {
         NavigationLink {
             AlbumView(album:album)
         } label: {
+            if across == 1 {
+                HStack(spacing:14) {
+                    Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).frame(width:58,height:58)
+                    VStack(alignment:.leading,spacing:4) {
+                        Text(album.title).font(.body.weight(.semibold)).lineLimit(1)
+                        Text(album.artist.isEmpty ? count : "\(album.artist) · \(count)")
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength:0)
+                }.contentShape(Rectangle())
+            } else {
             VStack(alignment:.leading,spacing:4) {
                 Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).padding(.bottom,3)
-                Text(album.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(album.title).font(small ? .caption.weight(.semibold) : .subheadline.weight(.semibold)).lineLimit(1)
                 Text(album.artist.isEmpty ? "\(album.songs.count) tracks" : album.artist)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .font(small ? .caption2 : .caption).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth:.infinity,alignment:.leading)
+            }
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -55,11 +70,19 @@ struct AlbumTile: View {
 struct AlbumGrid: View {
     let albums: [Album]
     var letters: [Letter] = []
+    @EnvironmentObject private var stage: Stage
+    @AppStorage("albumsAcross") private var across = 2
+    private var columns: [GridItem] {
+        let gap: CGFloat = across == 3 ? 10 : (across == 1 ? 24 : 14)
+        // All the covers on an open iPhone Duo: as many as fit, in the size chosen.
+        if stage.wide && stage.spread == .albums { return [GridItem(.adaptive(minimum:across == 3 ? 100 : (across == 1 ? 280 : 140)),spacing:gap)] }
+        return Array(repeating:GridItem(.flexible(),spacing:gap),count:min(max(across,1),3))
+    }
     var body: some View {
         ScrollViewReader { reader in
             ScrollView {
-                LazyVGrid(columns:[GridItem(.adaptive(minimum:140),spacing:14)],alignment:.leading,spacing:20) {
-                    ForEach(albums) { album in AlbumTile(album:album) }
+                LazyVGrid(columns:columns,alignment:.leading,spacing:across == 2 ? 20 : 14) {
+                    ForEach(albums) { album in AlbumTile(album:album,across:across) }
                 }
                 .padding(.leading)
                 .padding(.trailing, letters.count > 1 ? 30 : 16)
@@ -144,6 +167,7 @@ struct EmptyLibrary: View {
 
 struct Browser: View {
     @Binding var picker: Bool
+    @EnvironmentObject private var look: Look
     @EnvironmentObject private var stage: Stage
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
@@ -153,6 +177,7 @@ struct Browser: View {
     @AppStorage("searchShowsSongs") private var showSongs = false
     @State private var searching = false
     @State private var mode = 0
+    @FocusState private var typing: Bool
     private struct SearchKey: Hashable {
         let text: String
         let grouped: Bool
@@ -161,6 +186,7 @@ struct Browser: View {
     private var all: [Track] { library.catalogue.tracks }
     var body: some View {
         VStack(spacing:10) {
+            searchLine
             if query.isEmpty {
                 Picker("Show",selection:$mode) {
                     Text(library.shelf.titled ? "Albums" : "Folders").tag(0)
@@ -178,24 +204,13 @@ struct Browser: View {
             else if let done = library.titleProgress {
                 AlbumProgress(done: done, total: all.count).padding(.horizontal)
             }
-            content
+            content.scrollDismissesKeyboard(.immediately)
         }
-        // The tab already says Library, so the space goes to the albums.
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
+        .padding(.top,6)
+        // The search line takes the place of the bar at the top, so the space goes to the albums.
+        .navigationTitle("Library")
+        .toolbar(.hidden,for:.navigationBar)
         .skinned()
-        .toolbar {
-            ToolbarItem(placement:.topBarTrailing) {
-                Button { player.play(all,root:library.root,stamp:library.date,shuffle:true) }
-                label: { Label("Shuffle library",systemImage:"shuffle") }
-            }
-            if stage.wide && stage.spread == .albums {
-                ToolbarItem(placement:.topBarTrailing) {
-                    Button { stage.show(.split) } label: { Label("Show the player",systemImage:"rectangle.split.2x1") }
-                }
-            }
-        }
-        .searchable(text:$query,placement:.navigationBarDrawer(displayMode:.always),prompt:"Artist, album or filename")
         .task(id: SearchKey(text: query, grouped: library.shelf.titled, albums: library.shelf.albums.count)) {
             guard !query.isEmpty else { results = []; albumResults = []; searching = false; return }
             searching = true
@@ -211,6 +226,49 @@ struct Browser: View {
             albumResults = albums
             searching = false
         }
+    }
+    /// The search box, with the buttons beside it. It stretches over them while you type.
+    private var searchLine: some View {
+        HStack(spacing:10) {
+            HStack(spacing:8) {
+                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                TextField("Artist, album or filename",text:$query)
+                    .focused($typing).submitLabel(.search).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .frame(maxHeight:.infinity)
+                if typing || !query.isEmpty {
+                    Button { query = ""; typing = false } label: {
+                        Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).frame(width:36,height:44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("Close search")
+                }
+            }
+            .padding(.leading,14).padding(.trailing,6).frame(height:44)
+            .background(look.surface,in:Capsule())
+            .contentShape(Capsule()).onTapGesture { typing = true }
+            if !typing {
+                HStack(spacing:0) {
+                    if stage.wide && stage.spread == .albums {
+                        key("Show the player","rectangle.split.2x1") { stage.show(.split) }
+                    }
+                    key("Surprise me","dice") { surprise() }.disabled(library.shelf.albums.isEmpty)
+                    key("Shuffle library","shuffle") { player.play(all,root:library.root,stamp:library.date,shuffle:true) }.disabled(all.isEmpty)
+                }
+                .padding(.horizontal,4).background(look.surface,in:Capsule()).transition(.opacity)
+            }
+        }
+        .padding(.horizontal)
+        .animation(.easeInOut(duration:0.2),value:typing)
+    }
+    private func key(_ name: String, _ symbol: String, _ act: @escaping () -> Void) -> some View {
+        Button(action:act) { Image(systemName:symbol).font(.title3).frame(width:44,height:44).contentShape(Rectangle()) }
+            .buttonStyle(.plain).foregroundStyle(look.accent).accessibilityLabel(name)
+    }
+    /// Plays a whole album picked at random, but not the one that's on.
+    private func surprise() {
+        let on = player.track
+        let albums = library.shelf.albums
+        let others = albums.filter { album in !album.songs.contains { $0.id == on?.id } }
+        guard let album = others.randomElement() ?? albums.randomElement() else { return }
+        player.play(album.songs,root:library.root,stamp:library.date)
     }
     @ViewBuilder private var content: some View {
         if !query.isEmpty {
@@ -332,49 +390,117 @@ struct Collections: View {
     @EnvironmentObject private var look: Look
     @State private var adding = false
     @State private var name = ""
+    @State private var query = ""
+    private var needle: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+    /// Every song in a playlist or favourite that matches.
+    private var found: [Track] {
+        var seen = Set<String>()
+        let paths = library.lists.flatMap(\.paths) + library.favourites.sorted()
+        let songs = paths.filter { seen.insert($0).inserted }.compactMap { library.catalogue.byPath[$0] }
+        return Catalogue(sorted:songs).matching(needle,titles:library.titles)
+    }
     var body: some View {
-        List {
-            NavigationLink { MixView(id:nil) } label: { Label("Favourites",systemImage:"heart.fill") }
-                .listRowBackground(look.surface)
-            Section {
-                ForEach(library.lists) { list in
-                    NavigationLink { MixView(id:list.id) } label: { Label(list.name,systemImage:"music.note.list") }
-                }.onDelete { library.removeList($0) }
-                Button { name = ""; adding = true } label: { Label("New playlist",systemImage:"plus.circle.fill") }
-            } footer: { Text("Use ••• beside a song to add it to a playlist. Swipe left to delete a playlist. Songs stay in your music folder.") }
-                .listRowBackground(look.surface)
+        Group {
+            if needle.isEmpty { all } else { results }
         }
         .navigationTitle("Playlists")
         .skinned()
+        .searchable(text:$query,prompt:"Playlists and the songs in them")
         .alert("New playlist",isPresented:$adding) {
             TextField("Name",text:$name)
             Button("Cancel",role:.cancel) {}
             Button("Create") { library.addList(name) }.disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
         }
     }
+    private var all: some View {
+        List {
+            Section {
+                NavigationLink { MixView(kind:.favourites) } label: { Label("Favourites",systemImage:"heart.fill") }
+                NavigationLink { MixView(kind:.recent) } label: { Label("Recently played",systemImage:"clock.arrow.circlepath") }
+                NavigationLink { MixView(kind:.most) } label: { Label("Most played",systemImage:"chart.bar.fill") }
+            }.listRowBackground(look.surface)
+            Section {
+                ForEach(library.lists) { list in
+                    NavigationLink { MixView(kind:.list(list.id)) } label: { Label(list.name,systemImage:"music.note.list") }
+                }.onDelete { library.removeList($0) }
+                Button { name = ""; adding = true } label: { Label("New playlist",systemImage:"plus.circle.fill") }
+            } footer: { Text("Use ••• beside a song to add it to a playlist. Swipe left to delete a playlist. Songs stay in your music folder.") }
+                .listRowBackground(look.surface)
+        }
+    }
+    @ViewBuilder private var results: some View {
+        let songs = found
+        let lists = library.lists.filter { $0.name.localizedStandardContains(needle) }
+        if songs.isEmpty && lists.isEmpty { ContentUnavailableView.search(text:needle).frame(maxWidth:.infinity,maxHeight:.infinity) }
+        else {
+            List {
+                ForEach(lists) { list in
+                    NavigationLink { MixView(kind:.list(list.id)) } label: { Label(list.name,systemImage:"music.note.list") }
+                }.listRowBackground(look.surface)
+                ForEach(songs) { song in SongRow(song:song,songs:songs) }.listRowBackground(Color.clear)
+            }
+        }
+    }
 }
 
 struct MixView: View {
-    let id: UUID?
+    enum Kind: Equatable { case favourites, recent, most, list(UUID) }
+    let kind: Kind
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @State private var query = ""
+    private var list: Mix? {
+        guard case .list(let id) = kind else { return nil }
+        return library.lists.first { $0.id == id }
+    }
+    private var paths: [String] {
+        switch kind {
+        case .favourites: return library.favourites.sorted()
+        case .recent: return library.plays.recent
+        case .most: return library.plays.most
+        case .list: return list?.paths ?? []
+        }
+    }
+    private var title: String {
+        switch kind {
+        case .favourites: return "Favourites"
+        case .recent: return "Recently played"
+        case .most: return "Most played"
+        case .list: return list?.name ?? "Playlist"
+        }
+    }
+    private var needle: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     var body: some View {
-        let list = library.lists.first { $0.id == id }
-        let paths = list?.paths ?? library.favourites.sorted()
-        let songs = paths.compactMap { library.catalogue.byPath[$0] }
+        let paths = self.paths
+        let all = paths.compactMap { library.catalogue.byPath[$0] }
+        let songs = needle.isEmpty ? all : Catalogue(sorted:all).matching(needle,titles:library.titles)
         VStack {
-            if paths.count > songs.count {
-                Text("\(paths.count - songs.count) not in your library right now").font(.caption).foregroundStyle(.secondary)
+            if paths.count > all.count {
+                Text("\(paths.count - all.count) not in your library right now").font(.caption).foregroundStyle(.secondary)
             }
-            if songs.isEmpty { ContentUnavailableView("No songs yet",systemImage:"music.note.list") }
+            if all.isEmpty { ContentUnavailableView(kind == .recent || kind == .most ? "Nothing played yet" : "No songs yet",systemImage:"music.note.list") }
+            else if songs.isEmpty { ContentUnavailableView.search(text:needle) }
+            else if let list {
+                List {
+                    ForEach(songs) { song in SongRow(song:song,songs:songs).listRowBackground(Color.clear) }
+                        .onMove(perform:needle.isEmpty ? { library.move(songs.map(\.path),from:$0,to:$1,in:list.id) } : nil)
+                        .onDelete { places in library.drop(places.map { songs[$0].path },from:list.id) }
+                }.listStyle(.plain)
+            }
             else { TrackList(songs:songs) }
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
-        .navigationTitle(list?.name ?? "Favourites")
+        .navigationTitle(title)
         .skinned()
+        .searchable(text:$query,prompt:"Search \(title)")
         .toolbar {
-            Button { player.play(songs,root:library.root,stamp:library.date,shuffle:true) }
-            label: { Label("Shuffle",systemImage:"shuffle") }.disabled(songs.isEmpty)
+            ToolbarItem(placement:.topBarTrailing) {
+                Button { player.play(songs,root:library.root,stamp:library.date,shuffle:true) }
+                label: { Label("Shuffle",systemImage:"shuffle") }.disabled(songs.isEmpty)
+            }
+            if list != nil && !songs.isEmpty && needle.isEmpty {
+                ToolbarItem(placement:.topBarTrailing) { EditButton() }
+            }
         }
     }
 }

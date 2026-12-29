@@ -2,21 +2,23 @@
 
 A music player for your own files. It plays them right where they are on your iPhone, with no account, no ads and no tracking.
 
-Version 0.4.1, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
+Version 0.5.4, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
 
 ## What it does
 
 - Plays MP3, M4A, FLAC, WAV, AIFF, AAC, ALAC, CAF and M4B from any folders in the Files app, several at once, USB drives included. Your files are never moved or changed.
-- Browses by album, artist, newest or track, with an A to Z strip. Search shows the albums or the songs it finds.
+- Browses by album, artist, newest or track, as a list or two or three albums across, with an A to Z strip. Search shows the albums or the songs it finds.
 - Plays albums in track number order, disc by disc.
 - No gap between songs when the two files match.
-- A 24-band equaliser with 17 presets. It turns the level down to make room for boosts, so loud parts don't crackle.
+- A 24-band equaliser with 17 presets. Slide, step by half a dB, or type the exact number. It turns the level down to make room for boosts, so loud parts don't crackle.
+- A separate sound for each output, so headphones, car and speaker keep their own settings.
 - Midnight, for late listening: deep bass and bright treble, with quiet parts brought up and loud parts held back. Your usual sound comes back when you switch it off.
 - On an open iPhone Duo, the library and player sit side by side and can swap sides. Or fill the screen with all your album covers, or with the one that's playing.
 - Six skins. Cover takes its colours from the album that is playing.
-- Playlists, favourites, play next, shuffle and repeat.
+- Playlists you can search and put in order, favourites, play next, shuffle and repeat. Recently played and Most played fill themselves in, and Surprise me picks an album.
+- Crossfade between songs, except on albums playing in order.
 - A sleep timer that fades out, or stops after the current song.
-- Picks up where you left off.
+- Picks up where you left off, and remembers your place in every recording over 20 minutes.
 - Works with the lock screen, headphone buttons, AirPlay and Bluetooth.
 
 ## Install it

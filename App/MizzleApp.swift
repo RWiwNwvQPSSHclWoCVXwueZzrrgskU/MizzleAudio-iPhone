@@ -119,7 +119,10 @@ struct Home: View {
         }
         .onChange(of: stage.spread) { _, next in if next == .albums && stage.wide { tab = 0 } }
         .tint(look.accent)
-        .onAppear { library.start() }
+        .onAppear {
+            player.played = { [weak library = library] in library?.played($0) }
+            library.start()
+        }
         .onReceive(player.$cover) { look.take($0) }
         .onChange(of: phase) { _, next in if next != .active { player.savePlace() } else { library.reconnect() } }
         .onChange(of: library.date) { _, date in
@@ -245,6 +248,7 @@ struct Options: View {
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var stage: Stage
     @Binding var picker: Bool
+    @AppStorage("albumsAcross") private var across = 2
     @State private var confirmRefresh = false
     @State private var confirmReset = false
     @State private var removing: FolderRow?
@@ -257,14 +261,26 @@ struct Options: View {
         .navigationTitle("Settings")
         .skinned()
     }
+    private func explain(_ symbol: String, _ name: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: symbol).foregroundStyle(look.accent).frame(width: 26)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).font(.subheadline.weight(.semibold))
+                Text(text).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
     @ViewBuilder private var sections: some View {
             Section {
                 SkinPicker()
             } header: { Text("Skin") } footer: { Text("Cover takes its colours from the album that is playing.") }
             Section {
                 Toggle("No gap between songs", isOn: $player.noGap)
+                Picker("Crossfade", selection: $player.crossfade) {
+                    ForEach(Blend.choices, id: \.self) { Text($0 == 0 ? "Off" : "\(Int($0)) seconds").tag($0) }
+                }
             } header: { Text("Playback") } footer: {
-                Text("Live albums and mixes run straight on where the files allow it. Songs with different sample rates still have a short gap.")
+                Text("Crossfade blends the end of one song into the start of the next. With No gap on, an album playing in order isn’t blended. Live albums and mixes run straight on where the files allow it. Songs with different sample rates still have a short gap.")
             }
             Section {
                 ForEach(library.folders) { folder in
@@ -339,6 +355,11 @@ struct Options: View {
                 if let date = library.indexed { LabeledContent("Last scanned",value:date.formatted(date:.abbreviated,time:.shortened)) }
             }
             Section("Albums") {
+                Picker("Albums across", selection: $across) {
+                    Text("1, as a list").tag(1)
+                    Text("2").tag(2)
+                    Text("3").tag(3)
+                }
                 Picker("Group by", selection: Binding(get: { library.useTitles }, set: { library.setGrouping($0) })) {
                     Text("Album title (Mac)").tag(true)
                     Text("Folder").tag(false)
@@ -372,6 +393,12 @@ struct Options: View {
                 Text("Album title combines matching titles across folders and artists, like Mizzle on Mac. Tracks with no album tag share Unknown album. Songs play in track number order. Choose Folder to keep separate editions apart, in file name order.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Section("What the buttons do") {
+                explain("dice", "Surprise me, in the Library", "Picks one album at random and plays it in order.")
+                explain("shuffle", "Shuffle, in the Library", "Plays every song you have, all mixed up.")
+                explain("shuffle", "Shuffle, in the player", "Mixes up the songs that are lined up. It’s red when it’s on. Tap it again to go back to their usual order.")
+                explain("repeat", "Repeat, in the player", "Tap once to repeat everything that’s lined up, and again to repeat just this song, which shows a small 1. A third tap turns it off. It’s red when it’s on.")
+            }
             Section("About this library") {
                 Text("Search matches folders and file names. In album title view it also matches album and artist tags.")
                 Text("Rescan after adding or moving music. Newest goes by each file’s date. Playlists and favourites go by where each song is, so moving or renaming files takes them out.")
@@ -392,7 +419,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.4.1")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.5.4")
             }
     }
 }

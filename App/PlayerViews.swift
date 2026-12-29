@@ -74,7 +74,29 @@ private struct Scrub: View {
     let duration: Double
     let seek: (Double) -> Void
     @State private var preview: Double?
-    private func time(_ seconds: Double) -> String {
+    @State private var pause: Task<Void,Never>?
+    @State private var last: (place: Double, at: Date)?
+    // Since iOS 26 the slider doesn't always say when it has been let go, or says so before its last move.
+    // So the song also follows once the bar has been still for a moment.
+    private func move(to target: Double, from shown: Double) {
+        guard duration > 0, abs(target-shown) > 0.05 else { return }
+        if let last, abs(last.place-target) < 0.5, Date().timeIntervalSince(last.at) < 1 { return }
+        preview = target
+        pause?.cancel()
+        pause = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds:400_000_000) } catch { return }
+            settle()
+        }
+    }
+    private func settle() {
+        pause?.cancel()
+        pause = nil
+        guard let target = preview else { return }
+        preview = nil
+        last = (target,Date())
+        seek(target)
+    }
+    static func time(_ seconds: Double) -> String {
         let n = Int(max(0,seconds))
         if n >= 3600 { return String(format:"%d:%02d:%02d",n/3600,n/60%60,n%60) }
         return String(format:"%d:%02d",n/60,n%60)
@@ -82,10 +104,10 @@ private struct Scrub: View {
     var body: some View {
         let value = min(duration,preview ?? clock.seconds)
         VStack(spacing:0) {
-            Slider(value:Binding(get:{ value },set:{ preview = $0 }),in:0...max(1,duration),onEditingChanged:{ editing in
-                if !editing, let target = preview { seek(target); preview = nil }
+            Slider(value:Binding(get:{ value },set:{ move(to:$0,from:value) }),in:0...max(1,duration),onEditingChanged:{ editing in
+                if !editing { settle() }
             }).accessibilityLabel("Playback position").disabled(duration <= 0)
-            HStack { Text(time(value)); Spacer(); Text("−"+time(duration-value)) }
+            HStack { Text(Self.time(value)); Spacer(); Text("−"+Self.time(duration-value)) }
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
     }
@@ -185,6 +207,11 @@ struct PlayingView: View {
             Text(player.title).font(.title2.bold()).lineLimit(2)
             if !player.artist.isEmpty { Text(player.artist).font(.headline).foregroundStyle(look.accent) }
             Text(player.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            if let from = player.continued {
+                Button { player.fromStart() } label: {
+                    Label("Carried on from \(Scrub.time(from)). Start again?",systemImage:"arrow.counterclockwise").font(.caption.weight(.semibold))
+                }.padding(.top,4)
+            }
         }.multilineTextAlignment(.center)
         Scrub(clock:player.clock,duration:player.duration,seek:player.seek).id(player.track?.id)
         controls
@@ -232,10 +259,19 @@ struct PlayingView: View {
                 .foregroundStyle(on ? look.accent : Color.secondary)
         }.accessibilityLabel(on ? "Sleep timer on" : "Sleep timer")
     }
+    /// Red on every skin, so it's plain to see when it's on.
+    private func onOff(_ symbol: String, _ on: Bool) -> some View {
+        let red = Color(red:1,green:0.27,blue:0.23)
+        return Image(systemName:symbol).fontWeight(on ? .bold : .regular).frame(width:38,height:38)
+            .foregroundStyle(on ? red : Color.secondary)
+            .background(on ? red.opacity(0.2) : Color.clear,in:Circle())
+            .frame(height:44).contentShape(Rectangle())
+    }
     private var controls: some View {
         HStack {
-            Button { player.shuffleQueue() } label: { Image(systemName:"shuffle").frame(width:36,height:44) }
-                .foregroundStyle(player.shuffled ? look.accent : Color.secondary).accessibilityLabel("Shuffle")
+            Button { player.shuffleQueue() } label: {
+                onOff("shuffle",player.shuffled)
+            }.accessibilityLabel(player.shuffled ? "Shuffle on" : "Shuffle off")
             Spacer()
             Button { player.previous() } label: { Image(systemName:"backward.fill").font(.title).frame(height:48) }
                 .accessibilityLabel("Previous")
@@ -252,9 +288,8 @@ struct PlayingView: View {
                 .accessibilityLabel("Next")
             Spacer()
             Button { player.repeatMode = player.repeatMode.next } label: {
-                Image(systemName:player.repeatMode == .one ? "repeat.1" : "repeat").frame(width:36,height:44)
-            }.foregroundStyle(player.repeatMode == .off ? Color.secondary : look.accent)
-                .accessibilityLabel("Repeat \(player.repeatMode.rawValue)")
+                onOff(player.repeatMode == .one ? "repeat.1" : "repeat",player.repeatMode != .off)
+            }.accessibilityLabel("Repeat \(player.repeatMode.rawValue)")
         }.buttonStyle(.plain).font(.title3)
     }
 }

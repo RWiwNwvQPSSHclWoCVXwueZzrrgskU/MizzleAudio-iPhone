@@ -170,6 +170,56 @@ check(late.valid && late.enabled && late.gains[0] == 4.5 && late.gains[23] == 4,
 check(late.gains[9...12].allSatisfy { $0 == 0.0 }, "And leaves voices alone")
 check(Double(late.preamp) <= -late.peak - 2 && late.preamp >= -14, "Its preamp makes room for the boosts, then comes down further")
 
+// Places in long recordings
+var spots = Spots()
+spots.note("set", seconds: 2590, duration: 7200)
+spots.note("song", seconds: 100, duration: 240)
+check(spots.start("set") == 2590 && spots.start("song") == nil, "Long sets keep their place, songs don't")
+spots.note("set", seconds: 0, duration: 7200)
+check(spots.start("set") == nil, "Starting again forgets the place")
+spots.note("set", seconds: 7170, duration: 7200)
+check(spots.start("set") == nil, "So does reaching the end")
+for i in 0..<320 { spots.note("s\(i)", seconds: 100, duration: 7200, now: Date(timeIntervalSince1970: Double(i))) }
+check(spots.at.count == Spots.most && spots.start("s0") == nil && spots.start("s319") == 100, "Only the oldest places are forgotten")
+check(try JSONDecoder().decode(Spots.self, from: JSONEncoder().encode(spots)) == spots, "Places are saved")
+
+// Played lists
+var plays = Plays()
+for p in ["a", "b", "c", "b", "a", "b"] { plays.add(p) }
+check(plays.recent == ["b", "a", "c"] && plays.most == ["b", "a", "c"], "Recently and most played")
+plays.add("c")
+check(plays.recent == ["c", "b", "a"] && plays.most == ["b", "c", "a"], "A tie goes to the one heard last")
+for i in 0..<6000 { plays.add("x\(i)") }
+check(plays.recent.count == 100 && plays.counts.count <= 5000 && plays.most.first == "b", "The lists stay a sensible size")
+
+// Playlist order
+var mix = Mix(name: "M")
+mix.paths = ["a", "gone", "b", "c", "d"]
+mix.move(["a", "b", "c", "d"], from: IndexSet([3]), to: 0)
+check(mix.paths == ["d", "gone", "a", "b", "c"], "Drag a song to the top. One that's missing keeps its place")
+mix.move(["d", "a", "b", "c"], from: IndexSet([0, 1]), to: 4)
+check(mix.paths == ["b", "gone", "c", "d", "a"], "Drag two to the end")
+mix.move(["b", "c", "d", "a"], from: IndexSet([1]), to: 2)
+check(mix.paths == ["b", "gone", "c", "d", "a"], "Dropping it where it was changes nothing")
+
+// Crossfade
+let one = track("A/X/1.mp3"), two = track("A/X/2.mp3"), other = track("A/Y/1.mp3")
+check(!Blend.suits(one, two, shuffled: false, noGap: true) && Blend.suits(one, other, shuffled: false, noGap: true)
+      && Blend.suits(one, two, shuffled: true, noGap: true) && Blend.suits(one, two, shuffled: false, noGap: false), "An album in order isn't blended")
+check(!Blend.fits(240, 0) && Blend.fits(240, 12) && !Blend.fits(30, 12), "Off, on, and too short")
+
+// A sound for each output
+check(OutputSound.key(type: "BluetoothA2DPOutput", uid: "AA:BB:CC-tacl") == OutputSound.key(type: "BluetoothHFP", uid: "AA:BB:CC-tsco"), "Headphones are the same ones during a call")
+check(OutputSound.key(type: "Speaker", uid: "Speaker") == "phone" && OutputSound.key(type: "BluetoothA2DPOutput", uid: "11:22-tacl") != OutputSound.key(type: "BluetoothA2DPOutput", uid: "AA:BB-tacl"), "Each output is told apart")
+let kept3 = ["phone": OutputSound(sound: Sound(), night: .midnight, midnight: true)]
+check(try JSONDecoder().decode([String: OutputSound].self, from: JSONEncoder().encode(kept3)) == kept3, "Sounds for each output are saved")
+
+// Typing in the equaliser
+let span = -12.0...12.0
+check(["3", "+2,5", "\u{2212}4.5 dB", " 6dB ", "-0", "99", "3.27"].map { Sound.typed($0, in: span) ?? .nan } == [3, 2.5, -4.5, 6, 0, 12, 3.3], "Numbers typed in different ways")
+check(Sound.typed("", in: span) == nil && Sound.typed("abc", in: span) == nil && Sound.typed("nan", in: span) == nil && Sound.typed("4", in: -12...0) == 0, "Anything else is ignored, and the preamp stays at or below 0")
+check(Sound.half(3.27, in: span) == 3.5 && Sound.half(-0.1, in: span) == 0 && Sound.half(12.5, in: span) == 12 && Sound.text(-0.0) == "0.0" && Sound.text(3) == "+3.0", "Half steps")
+
 // iPhone Duo
 check(!Room(width: 402).isWide && !Room(width: 440).isWide && Room(width: 669).isWide && Room(width: 800, trailing: 71).isWide, "Side by side only when there's room")
 let open = Room(width: 800, leading: 0, trailing: 71)

@@ -452,6 +452,7 @@ final class Library: ObservableObject {
     @Published private(set) var count = 0
     @Published private(set) var favourites = Set<String>()
     @Published private(set) var lists: [Mix] = []
+    @Published private(set) var plays = Plays()
     @Published var problem: String?
     private var work: Task<Void,Never>?
     private var operation = UUID()
@@ -497,6 +498,7 @@ final class Library: ObservableObject {
     private func readLists() {
         favourites = Set(defaults.stringArray(forKey: "stars-" + book.key) ?? [])
         lists = decode([Mix].self, "lists-" + book.key) ?? []
+        plays = decode(Plays.self, "plays-" + book.key) ?? Plays()
     }
 
     /// Opens a followed folder. nil when it isn't there, such as a drive that's been unplugged.
@@ -604,6 +606,7 @@ final class Library: ObservableObject {
         date = nil
         favourites = []
         lists = []
+        plays = Plays()
         problem = nil
         tagsSaved = false
         useTitles = true
@@ -763,6 +766,22 @@ final class Library: ObservableObject {
     func addList(_ name: String) {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty { lists.append(Mix(name: title)); persist() }
+    }
+    /// Called once enough of a song has been heard.
+    func played(_ track: Track) {
+        guard let root else { return }
+        plays.add(track.path)
+        defaults.set(try? JSONEncoder().encode(plays), forKey: "plays-"+root.key)
+    }
+    func move(_ visible: [String], from: IndexSet, to: Int, in id: UUID) {
+        guard let i = lists.firstIndex(where: { $0.id == id }) else { return }
+        lists[i].move(visible, from: from, to: to)
+        persist()
+    }
+    func drop(_ paths: [String], from id: UUID) {
+        guard let i = lists.firstIndex(where: { $0.id == id }) else { return }
+        lists[i].paths.removeAll { paths.contains($0) }
+        persist()
     }
     func removeList(_ index: IndexSet) { lists.remove(atOffsets: index); persist() }
     func toggle(_ song: Track, in id: UUID) {
