@@ -189,8 +189,19 @@ for p in ["a", "b", "c", "b", "a", "b"] { plays.add(p) }
 check(plays.recent == ["b", "a", "c"] && plays.most == ["b", "a", "c"], "Recently and most played")
 plays.add("c")
 check(plays.recent == ["c", "b", "a"] && plays.most == ["b", "c", "a"], "A tie goes to the one heard last")
-for i in 0..<6000 { plays.add("x\(i)") }
-check(plays.recent.count == 100 && plays.counts.count <= 5000 && plays.most.first == "b", "The lists stay a sensible size")
+for i in 0..<50_000 { plays.add("x\(i)") }
+check(plays.recent.count == 100 && plays.counts.count == 50_003 && plays.last?.count == 50_003 && plays.most.first == "b" && plays.most.count == 100, "Every song played is remembered, however many")
+var mixture = Plays()
+for i in 0..<3000 { mixture.add("m\(i * 7919 % 1000)") }
+for i in 0..<400 { mixture.add("m\(i * i % 1000)") }
+let ranks = Dictionary(uniqueKeysWithValues: mixture.recent.enumerated().map { ($1, $0) })
+let slow = mixture.counts.sorted { a, b in
+    if a.value != b.value { return a.value > b.value }
+    let x = ranks[a.key] ?? Int.max, y = ranks[b.key] ?? Int.max
+    return x == y ? a.key < b.key : x < y
+}.prefix(100).map(\.key)
+check(mixture.most == slow, "The quick way to find Most played gives the same answer as sorting everything")
+check(plays.forgotten([Album(id: "early", songs: [track("x7")]), Album(id: "new", songs: [track("Never/1.mp3")])]).map(\.id) == ["new"], "An album played long ago is never called unplayed")
 
 // Playlist order
 var mix = Mix(name: "M")

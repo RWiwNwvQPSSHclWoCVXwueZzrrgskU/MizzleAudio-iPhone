@@ -136,6 +136,44 @@ enum Store {
     }
 }
 
+/// What's been played. There's no limit on how many songs it covers. It can't be made again, so unlike the index
+/// it's kept where iPhone backups include it.
+enum PlayLog {
+    private static let queue = DispatchQueue(label: "mizzle.plays", qos: .utility)
+    static let folder: URL = {
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Mizzle History", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }()
+    private static func file(_ key: String) -> URL { folder.appendingPathComponent("Plays-" + key + ".plist") }
+
+    static func load(_ key: String) -> Plays {
+        queue.sync {
+            if let data = try? Data(contentsOf: file(key)), let found = try? PropertyListDecoder().decode(Plays.self, from: data) { return found }
+            // Before 0.6.7 it was kept with the settings, and only covered 5,000 songs.
+            let old = "plays-" + key
+            guard let data = UserDefaults.standard.data(forKey: old), let found = try? JSONDecoder().decode(Plays.self, from: data) else { return Plays() }
+            if write(found, key) { UserDefaults.standard.removeObject(forKey: old) }
+            return found
+        }
+    }
+    static func save(_ plays: Plays, _ key: String) { queue.async { _ = write(plays, key) } }
+    static func clear() {
+        queue.sync {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+            }
+        }
+    }
+    private static func write(_ plays: Plays, _ key: String) -> Bool {
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        guard let data = try? encoder.encode(plays) else { return false }
+        return (try? data.write(to: file(key), options: .atomic)) != nil
+    }
+}
+
 struct Snapshot: Codable {
     let date: Date
     let tracks: [Track]
@@ -459,7 +497,11 @@ final class Library: ObservableObject {
     @Published private(set) var count = 0
     @Published private(set) var favourites = Set<String>()
     @Published private(set) var lists: [Mix] = []
-    @Published private(set) var plays = Plays()
+    @Published private(set) var plays = Plays() {
+        didSet { mostPlayed = plays.most }
+    }
+    /// Worked out once after each song, because sorting a big collection takes a moment.
+    private(set) var mostPlayed: [String] = []
     @Published var problem: String?
     /// Told when a playlist changes: which one, what was in it, and what is now.
     var listChanged: ((UUID, [String], [String]) -> Void)?
@@ -507,7 +549,7 @@ final class Library: ObservableObject {
     private func readLists() {
         favourites = Set(defaults.stringArray(forKey: "stars-" + book.key) ?? [])
         lists = decode([Mix].self, "lists-" + book.key) ?? []
-        plays = decode(Plays.self, "plays-" + book.key) ?? Plays()
+        plays = PlayLog.load(book.key)
     }
 
     /// Opens a followed folder. nil when it isn't there, such as a drive that's been unplugged.
@@ -616,6 +658,7 @@ final class Library: ObservableObject {
         favourites = []
         lists = []
         plays = Plays()
+        PlayLog.clear()
         problem = nil
         tagsSaved = false
         useTitles = true
@@ -797,7 +840,7 @@ final class Library: ObservableObject {
     func played(_ track: Track) {
         guard let root else { return }
         plays.add(track.path)
-        defaults.set(try? JSONEncoder().encode(plays), forKey: "plays-"+root.key)
+        PlayLog.save(plays, root.key)
     }
     func move(_ visible: [String], from: IndexSet, to: Int, in id: UUID) {
         guard let i = lists.firstIndex(where: { $0.id == id }) else { return }

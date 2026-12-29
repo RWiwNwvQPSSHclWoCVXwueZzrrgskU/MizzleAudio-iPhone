@@ -465,7 +465,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.6.6")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.6.7")
             }
     }
 }

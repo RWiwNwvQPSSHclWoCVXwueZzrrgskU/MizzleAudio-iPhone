@@ -830,17 +830,11 @@ struct Plays: Codable, Equatable, Sendable {
 
     mutating func add(_ path: String, now: Date = Date()) {
         counts[path, default: 0] += 1
-        last = (last ?? [:]).merging([path: now]) { _, new in new }
+        if last == nil { last = [:] }
+        last?[path] = now
         recent.removeAll { $0 == path }
         recent.insert(path, at: 0)
         if recent.count > Self.shown { recent.removeLast(recent.count - Self.shown) }
-        if counts.count > 5000 {
-            let fresh = Set(recent)
-            for old in counts.filter({ !fresh.contains($0.key) }).sorted(by: { $0.value < $1.value }).prefix(500) {
-                counts[old.key] = nil
-                last?[old.key] = nil
-            }
-        }
     }
     /// Albums to dig out: those with nothing in them ever played, or else the ones left alone the longest.
     func forgotten(_ albums: [Album]) -> [Album] {
@@ -851,11 +845,21 @@ struct Plays: Codable, Equatable, Sendable {
     }
     var most: [String] {
         let place = Dictionary(uniqueKeysWithValues: recent.enumerated().map { ($1, $0) })
-        return Array(counts.sorted { a, b in
-            if a.value != b.value { return a.value > b.value }
-            let x = place[a.key] ?? Int.max, y = place[b.key] ?? Int.max
-            return x == y ? a.key < b.key : x < y
-        }.prefix(Self.shown).map(\.key))
+        typealias Entry = (path: String, count: Int, place: Int)
+        func before(_ a: Entry, _ b: Entry) -> Bool {
+            if a.count != b.count { return a.count > b.count }
+            return a.place == b.place ? a.path < b.path : a.place < b.place
+        }
+        // One look at each song, keeping only the best so far. Sorting all of a big collection would be slow.
+        var best: [Entry] = []
+        for (path, count) in counts {
+            if best.count == Self.shown, let worst = best.last, count < worst.count { continue }
+            let entry: Entry = (path, count, place[path] ?? Int.max)
+            if best.count == Self.shown, let worst = best.last, !before(entry, worst) { continue }
+            best.insert(entry, at: best.firstIndex { before(entry, $0) } ?? best.count)
+            if best.count > Self.shown { best.removeLast() }
+        }
+        return best.map(\.path)
     }
 }
 

@@ -700,7 +700,7 @@ struct MixView: View {
         switch kind {
         case .favourites: return library.favourites.sorted()
         case .recent: return library.plays.recent
-        case .most: return library.plays.most
+        case .most: return library.mostPlayed
         case .list: return list?.paths ?? []
         }
     }
