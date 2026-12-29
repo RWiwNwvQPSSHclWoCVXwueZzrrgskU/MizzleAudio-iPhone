@@ -2,29 +2,102 @@ import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
 
-// Lifetime of the grant follows the scanner, artwork requests and playback.
-final class MusicRoot: @unchecked Sendable {
-    let url: URL
-    let key: String
-    init(_ url: URL, key: String) throws {
-        self.url = url
-        self.key = key
-        guard url.startAccessingSecurityScopedResource() else { throw AccessIssue.noAccess }
+/// Mizzle's own folder, shown in Files under On My iPhone. An option for people with no music folder yet.
+enum OwnFolder {
+    static let key = "own"
+    static let name = "Mizzle Audio"
+    // The real path, so that it matches the paths found when the folder is read.
+    static let url: URL = {
+        let found = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard let real = realpath(found.path, nil) else { return found }
+        defer { free(real) }
+        return URL(fileURLWithPath: String(cString: real), isDirectory: true)
+    }()
+    static let samples = Bundle.main.url(forResource: "Sample", withExtension: nil)
+
+    static func holds(_ other: URL) -> Bool {
+        guard let real = realpath(other.path, nil) else { return false }
+        defer { free(real) }
+        let path = String(cString: real)
+        return path == url.path || path.hasPrefix(url.path + "/")
     }
-    deinit { url.stopAccessingSecurityScopedResource() }
-    func file(_ track: Track) -> URL { url.appendingPathComponent(track.path, isDirectory: false) }
-    func bookmark() throws -> Data {
-        try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+    static var isEmpty: Bool {
+        !(FileManager.default.subpaths(atPath: url.path) ?? []).contains { Track.formats.contains(($0 as NSString).pathExtension.lowercased()) }
     }
 }
 
+/// One folder, with permission to read it for as long as this is kept.
+final class MusicFolder: @unchecked Sendable {
+    let url: URL
+    let key: String
+    // Mizzle's own folder needs no permission from Files.
+    private let borrowed: Bool
+    init(_ url: URL, key: String) throws {
+        self.url = url
+        self.key = key
+        borrowed = url.startAccessingSecurityScopedResource()
+        guard borrowed || OwnFolder.holds(url) else { throw AccessIssue.noAccess }
+    }
+    deinit { if borrowed { url.stopAccessingSecurityScopedResource() } }
+    func file(_ path: String) -> URL { url.appendingPathComponent(path, isDirectory: false) }
+    func bookmark() throws -> Data {
+        if key == OwnFolder.key { return Data() }
+        return try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+    }
+    var isThere: Bool { (try? url.checkResourceIsReachable()) ?? false }
+    var realPath: String {
+        guard let real = realpath(url.path, nil) else { return url.standardizedFileURL.path }
+        defer { free(real) }
+        return String(cString: real)
+    }
+}
+
+/// One followed folder, ready to use, with the songs found in it.
+struct Part: Sendable {
+    let folder: MusicFolder
+    let mark: String
+    let tracks: [Track]          // as they are named inside the folder
+    let date: Date
+}
+
+/// Every followed folder that can be reached, as one library.
+final class MusicRoot: @unchecked Sendable {
+    let key: String
+    let parts: [Part]
+    private let marks: [String]
+    init(key: String, parts: [Part]) {
+        self.key = key
+        self.parts = parts
+        marks = parts.map(\.mark)
+    }
+    func part(of track: Track) -> Part? { FolderBook.owner(of: track.path, marks: marks).map { parts[$0.index] } }
+    func file(_ track: Track) -> URL {
+        guard let (i, path) = FolderBook.owner(of: track.path, marks: marks) else {
+            return URL(fileURLWithPath: "/nowhere/" + track.path)
+        }
+        return parts[i].folder.file(path)
+    }
+}
+
+/// What Settings shows for each folder.
+struct FolderRow: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let tracks: Int?             // nil while it can't be reached
+    var isOwn: Bool { id == OwnFolder.key }
+}
+
 enum AccessIssue: LocalizedError {
-    case noAccess, nothing, incomplete(Int), unavailable
+    case noAccess, nothing, incomplete(Int), unavailable, already(String), inside(String), around(String), empty(String)
     var errorDescription: String? {
         switch self {
         case .noAccess: return "Choose your music folder again to allow access in Files."
         case .nothing: return "No supported audio files were found. Choose the folder containing the albums."
         case .incomplete(let n): return "Couldn’t read \(n) items. The last complete index was kept. Check folder access and rescan."
+        case .already(let name): return "Mizzle is already following \(name)."
+        case .inside(let name): return "That folder is inside \(name), which Mizzle is already following. Rescan to pick up new music."
+        case .around(let name): return "That folder has \(name) inside it. Remove \(name) first, so its songs aren’t listed twice."
+        case .empty(let name): return "No music was found in \(name) this time, so its songs were left as they were. Check that it’s connected, then rescan."
         case .unavailable: return "This folder is unavailable. Check it in Files, then choose it again."
         }
     }
@@ -62,7 +135,7 @@ struct Snapshot: Codable {
     static func destination(_ key: String) -> URL {
         Store.folder.appendingPathComponent("Index-" + key + ".plist")
     }
-    static func restore(_ key: String) -> (Catalogue, Date)? {
+    static func restore(_ key: String) -> Snapshot? {
         let before = Store.old.appendingPathComponent("Index-" + key + ".plist")
         if !FileManager.default.fileExists(atPath: destination(key).path) {
             try? FileManager.default.moveItem(at: before, to: destination(key))
@@ -70,12 +143,12 @@ struct Snapshot: Codable {
         guard let data = try? Data(contentsOf: destination(key), options: .mappedIfSafe),
               let snapshot = try? PropertyListDecoder().decode(Self.self, from: data),
               !snapshot.tracks.isEmpty, snapshot.tracks.allSatisfy({ Track.safe($0.path) && $0.bytes >= 0 }) else { return nil }
-        return (Catalogue(sorted: snapshot.tracks), snapshot.date)
+        return snapshot
     }
 }
 
 enum Indexer {
-    static func scan(_ root: MusicRoot, progress: (Int) -> Void) throws -> Snapshot {
+    static func scan(_ root: MusicFolder, progress: (Int) -> Void) throws -> Snapshot {
         var problem: NSError?
         var skipped = 0
         var tracks: [Track] = []
@@ -110,7 +183,6 @@ enum Indexer {
         if aborted || Task.isCancelled { throw CancellationError() }
         if let problem { throw problem }
         if skipped != 0 { throw AccessIssue.incomplete(skipped) }
-        guard !tracks.isEmpty else { throw AccessIssue.nothing }
         tracks.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         return Snapshot(date: Date(), tracks: tracks)
     }
@@ -132,7 +204,7 @@ private final class FirstAnswer: @unchecked Sendable {
 
 private enum AlbumReader {
     // AVFoundation can hang on a damaged file. One bad song must not hold up the rest.
-    private static func bounded(_ track: Track, root: MusicRoot) async -> AlbumTag? {
+    private static func bounded(_ track: Track, root: MusicFolder) async -> AlbumTag? {
         // Music comes first. Reading slows down while a song is playing.
         if Quiet.shared.needed { try? await Task.sleep(nanoseconds: 45_000_000) }
         guard !Task.isCancelled else { return nil }
@@ -150,9 +222,9 @@ private enum AlbumReader {
         }
     }
 
-    private static func read(_ track: Track, root: MusicRoot) async -> AlbumTag? {
+    private static func read(_ track: Track, root: MusicFolder) async -> AlbumTag? {
         guard !Task.isCancelled else { return nil }
-        let url = root.file(track)
+        let url = root.file(track.path)
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let asset = AVURLAsset(url: url)
@@ -184,13 +256,45 @@ private enum AlbumReader {
         return nil
     }
 
+    /// The library's albums from the tags already saved. nil until one folder has nearly all of its tags,
+    /// so adding a folder doesn't change how the others look while the new one is read.
+    static func opening(_ parts: [Part], _ library: Catalogue) -> TitleIndex? {
+        var tags: [String: AlbumTag] = [:]
+        var ready = false
+        for part in parts {
+            let saved = saved(part.tracks, key: part.folder.key)
+            ready = ready || saved.ready(for: part.tracks)
+            tags.merge(saved.marked(part.tracks, part.mark)) { first, _ in first }
+        }
+        guard ready else { return nil }
+        return TitleIndex(tracks: library.tracks, cache: tags)
+    }
+
     // Only the scanner mutates the cache. Keep the number of open assets bounded.
-    static func build(_ tracks: [Track], root: MusicRoot, retry: Bool, refresh: Bool, shown: Bool,
+    static func build(_ parts: [Part], library: Catalogue, retry: Bool, refresh: Bool, shown: Bool,
                       progress: @Sendable (Int) async -> Void) async throws -> (TitleIndex?, Bool) {
+        var tags: [String: AlbumTag] = [:]
+        var written = true, changed = false
+        var before = 0
+        for part in parts {
+            let (found, saved, read) = try await fill(part, retry: retry, refresh: refresh) { [before] in await progress(before + $0) }
+            tags.merge(found.marked(part.tracks, part.mark)) { first, _ in first }
+            written = written && saved
+            changed = changed || read
+            before += part.tracks.count
+        }
+        try Task.checkCancellation()
+        return (shown && !changed ? nil : TitleIndex(tracks: library.tracks, cache: tags), written)
+    }
+
+    /// Reads the tags that are missing from one folder.
+    private static func fill(_ part: Part, retry: Bool, refresh: Bool,
+                             progress: @Sendable (Int) async -> Void) async throws -> (SavedTags, Bool, Bool) {
+        let tracks = part.tracks, root = part.folder
         var cache = saved(tracks, key: root.key)
         try Task.checkCancellation()
         let pending = cache.pending(tracks, retry: retry, refresh: refresh)
-        if pending.isEmpty { return (shown ? nil : TitleIndex(tracks: tracks, cache: cache.tags), true) }
+        if pending.isEmpty { return (cache, true, false) }
         var done = tracks.count - pending.count
         await progress(done)
         var written = true
@@ -222,7 +326,7 @@ private enum AlbumReader {
             }
         }
         try Task.checkCancellation()
-        return (TitleIndex(tracks: tracks, cache: cache.tags), written)
+        return (cache, written, true)
     }
 
     private static func file(_ key: String) -> URL {
@@ -311,13 +415,14 @@ final class Library: ObservableObject {
     private func readAlbums(refresh: Bool = false) {
         guard useTitles, let scope = root, albumWork == nil else { return }
         let ticket = albumTicket
-        let tracks = catalogue.tracks
+        let library = catalogue
+        guard !library.tracks.isEmpty else { return }
         let retry = retryFailed
         let shown = titles != nil
         retryFailed = false
         refreshing = refresh
         let worker = Task.detached(priority: .utility) { [weak self] in
-            try await AlbumReader.build(tracks, root: scope, retry: retry, refresh: refresh, shown: shown) { [weak self] value in
+            try await AlbumReader.build(scope.parts, library: library, retry: retry, refresh: refresh, shown: shown) { [weak self] value in
                 await self?.showProgress(value, for: ticket)
             }
         }
@@ -351,17 +456,136 @@ final class Library: ObservableObject {
     private var work: Task<Void,Never>?
     private var operation = UUID()
     private var began = false
-    private var needsBookmarkRefresh = false
     private let defaults = UserDefaults.standard
-    var source: Source? {
-        guard let data = defaults.data(forKey: "folder") else { return nil }
-        return try? JSONDecoder().decode(Source.self, from: data)
+
+    // MARK: Folders
+
+    @Published private(set) var folders: [FolderRow] = []
+    /// When the folders were last looked through.
+    @Published private(set) var indexed: Date?
+    private var book = FolderBook()
+    private var parts: [String: Part] = [:]      // by folder key. A folder that can't be reached isn't here.
+
+    var followsOwn: Bool { book.followed.contains { $0.key == OwnFolder.key } }
+    var hasSamples: Bool {
+        guard followsOwn, let samples = OwnFolder.samples else { return false }
+        return Samples.any(from: samples, in: OwnFolder.url)
     }
-    /// Every folder that is remembered. Versions before 0.1.8 kept only the current one.
-    private var folders: [Source] {
-        let list = defaults.data(forKey: "folders").flatMap { try? JSONDecoder().decode([Source].self, from: $0) } ?? []
-        guard let source, !list.contains(where: { $0.key == source.key }) else { return list }
-        return [source] + list
+    var awayCount: Int { folders.filter { $0.tracks == nil }.count }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ name: String) -> T? {
+        defaults.data(forKey: name).flatMap { try? JSONDecoder().decode(type, from: $0) }
+    }
+    private func saveBook() {
+        if let data = try? JSONEncoder().encode(book) { defaults.set(data, forKey: "book") }
+        Store.tidy(keeping: book.keys)
+    }
+
+    func start() {
+        guard !began else { return }
+        began = true
+        if let saved = decode(FolderBook.self, "book") { book = saved }
+        else {
+            // Before 0.3 there was one folder at a time.
+            book = FolderBook(current: decode(Source.self, "folder"), remembered: decode([Source].self, "folders") ?? [])
+            if !book.followed.isEmpty { saveBook() }
+        }
+        guard !book.key.isEmpty else { return }
+        readLists()
+        gather(scan: [])
+    }
+    private func readLists() {
+        favourites = Set(defaults.stringArray(forKey: "stars-" + book.key) ?? [])
+        lists = decode([Mix].self, "lists-" + book.key) ?? []
+    }
+
+    /// Opens a followed folder. nil when it isn't there, such as a drive that's been unplugged.
+    private func open(_ source: Source) -> MusicFolder? {
+        if source.key == OwnFolder.key { return try? MusicFolder(OwnFolder.url, key: source.key) }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: source.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
+              let folder = try? MusicFolder(url, key: source.key), folder.isThere else { return nil }
+        if stale, let fresh = try? folder.bookmark(), let i = book.followed.firstIndex(where: { $0.key == source.key }) {
+            book.followed[i].bookmark = fresh
+            saveBook()
+        }
+        return folder
+    }
+
+    /// Adds a folder chosen in Files.
+    func add(_ url: URL) {
+        do {
+            let picked = try MusicFolder(url, key: UUID().uuidString)
+            let path = picked.realPath
+            if FolderBook.overlap(path, with: OwnFolder.url.path) == .same { _ = addOwnFolder(); return }
+            for source in book.followed {
+                guard let old = parts[source.key]?.folder else { continue }
+                switch FolderBook.overlap(path, with: old.realPath) {
+                case .none: continue
+                case .same: throw AccessIssue.already(source.name)
+                case .inside: throw AccessIssue.inside(source.name)
+                case .around: throw AccessIssue.around(source.name)
+                }
+            }
+            let name = url.lastPathComponent
+            // One followed before, or one that has lost its connection, gets its playlists and tags back.
+            let before = (book.followed.filter { parts[$0.key] == nil } + book.known).first { old in
+                if old.key == OwnFolder.key { return false }
+                var stale = false
+                let place = try? URL(resolvingBookmarkData: old.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+                return place?.standardizedFileURL.path == url.standardizedFileURL.path
+            } ?? (book.followed.filter { parts[$0.key] == nil } + book.known).first { old in
+                // iOS can lose track of a drive. The same name and the same songs mean it's the same folder.
+                guard old.key != OwnFolder.key, old.name == name, let songs = Snapshot.restore(old.key)?.tracks else { return false }
+                let some = stride(from: 0, to: songs.count, by: max(1, songs.count / 12)).map { songs[$0] }
+                let there = some.filter { FileManager.default.fileExists(atPath: picked.file($0.path).path) }.count
+                return there * 2 > some.count
+            }
+            let folder = try MusicFolder(url, key: before?.key ?? picked.key)
+            let source = Source(key: folder.key, bookmark: try folder.bookmark(), name: name)
+            gather(scan: [folder.key], adding: (source, folder))
+        } catch { problem = error.localizedDescription }
+    }
+
+    /// Follows Mizzle's own folder. The first time, the sample music is put in it.
+    /// Returns false when there's no music in it yet.
+    func addOwnFolder() -> Bool {
+        do {
+            if !defaults.bool(forKey: "samplesGiven"), let samples = OwnFolder.samples {
+                try Samples.add(from: samples, to: OwnFolder.url)
+                defaults.set(true, forKey: "samplesGiven")
+            }
+            let folder = try MusicFolder(OwnFolder.url, key: OwnFolder.key)
+            gather(scan: [OwnFolder.key], adding: (Source(key: OwnFolder.key, bookmark: Data(), name: OwnFolder.name), folder))
+        } catch { problem = error.localizedDescription }
+        return !OwnFolder.isEmpty
+    }
+
+    /// Whether a song is in this folder.
+    func holds(_ track: Track, in key: String) -> Bool { root?.part(of: track)?.folder.key == key }
+
+    /// Stops following a folder. No files are deleted, and its playlists are kept in case it comes back.
+    func remove(_ key: String) {
+        stopScan()
+        cancelAlbums()
+        book.unfollow(key)
+        parts[key] = nil
+        saveBook()
+        assemble(operation)
+    }
+
+    func removeSamples() {
+        guard let samples = OwnFolder.samples else { return }
+        do { try Samples.remove(from: samples, in: OwnFolder.url) } catch { problem = error.localizedDescription }
+        gather(scan: [OwnFolder.key])
+    }
+
+    func rescan() { gather(scan: Set(book.followed.map(\.key))) }
+
+    /// Looks again for folders that couldn't be reached, such as a drive that's just been plugged in.
+    func reconnect() {
+        guard root != nil, !scanning, awayCount > 0 else { return }
+        if book.followed.contains(where: { parts[$0.key] == nil && open($0) != nil }) { gather(scan: []) }
     }
 
     /// Forgets everything Mizzle has saved and goes back to the welcome screen. The music itself is never touched.
@@ -370,6 +594,10 @@ final class Library: ObservableObject {
         cancelAlbums()
         arranging = UUID()
         root = nil
+        book = FolderBook()
+        parts = [:]
+        folders = []
+        indexed = nil
         titles = nil
         catalogue = Catalogue()
         shelf = Shelf()
@@ -378,47 +606,12 @@ final class Library: ObservableObject {
         lists = []
         problem = nil
         tagsSaved = false
-        needsBookmarkRefresh = false
         useTitles = true
         if let name = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: name) }
         Store.tidy(keeping: [])
         Task { await Artwork.shared.clear() }
     }
 
-    func start() {
-        guard !began else { return }
-        began = true
-        guard let old = source else { return }
-        do {
-            var stale = false
-            let url = try URL(resolvingBookmarkData: old.bookmark, options: [],
-                              relativeTo: nil, bookmarkDataIsStale: &stale)
-            let scope = try MusicRoot(url, key: old.key)
-            needsBookmarkRefresh = stale
-            load(scope, cached: true)
-        } catch { problem = AccessIssue.noAccess.localizedDescription }
-    }
-    private func save(_ scope: MusicRoot) throws {
-        let source = Source(key: scope.key, bookmark: try scope.bookmark(), name: scope.url.lastPathComponent)
-        defaults.set(try JSONEncoder().encode(source), forKey: "folder")
-        let known = Source.adding(source, to: folders)
-        defaults.set(try JSONEncoder().encode(known), forKey: "folders")
-        Store.tidy(keeping: known.map(\.key))
-    }
-    func choose(_ url: URL) {
-        do {
-            let path = url.standardizedFileURL.path
-            let known = folders.first { old in
-                var stale = false
-                let place = try? URL(resolvingBookmarkData: old.bookmark, options: [],
-                                     relativeTo: nil, bookmarkDataIsStale: &stale)
-                return place?.standardizedFileURL.path == path
-            }
-            let key = known?.key ?? UUID().uuidString
-            load(try MusicRoot(url, key: key), cached: false)
-        } catch { problem = error.localizedDescription }
-    }
-    func rescan() { if let root { load(root, cached: false) } }
     func cancel() {
         stopScan()
         readAlbums()
@@ -429,77 +622,135 @@ final class Library: ObservableObject {
         work = nil
         scanning = false
     }
-    private func load(_ scope: MusicRoot, cached: Bool) {
+
+    private struct Found: Sendable {
+        let folder: MusicFolder
+        let tracks: [Track]
+        let date: Date
+        let saved: Bool
+        let trouble: String?
+    }
+
+    /// Looks through the folders in `scan`, and uses what's already known about the rest.
+    private func gather(scan: Set<String>, adding: (source: Source, folder: MusicFolder)? = nil) {
         stopScan()
         cancelAlbums()
         let ticket = operation
         scanning = true
         count = 0
-        let wanted = useTitles
-        // Open straight into albums when their tags are already saved.
-        @Sendable func opening(_ library: Catalogue) -> TitleIndex? {
-            guard wanted else { return nil }
-            let tags = AlbumReader.saved(library.tracks, key: scope.key)
-            return tags.ready(for: library.tracks) ? TitleIndex(tracks: library.tracks, cache: tags.tags) : nil
+        var jobs: [(folder: MusicFolder, known: Part?)] = []
+        for source in book.followed where source.key != adding?.source.key {
+            let old = parts[source.key]
+            // Rescan also notices a drive that has gone or come back.
+            if let folder = old == nil || scan.contains(source.key) ? open(source) : old?.folder { jobs.append((folder, old)) }
         }
-        let worker = Task.detached(priority: .utility) { [weak self] () throws -> (Catalogue, Date, Bool, TitleIndex?) in
-            if cached, let (library, stamp) = Snapshot.restore(scope.key) {
-                return (library, stamp, true, opening(library))
-            }
-            let found = try Indexer.scan(scope) { [weak self] n in
-                Task { @MainActor in
-                    guard let self, self.operation == ticket, self.scanning else { return }
-                    self.count = n
+        let there = Set(jobs.map(\.folder.key))
+        if let adding { jobs.append((adding.folder, nil)) }
+        let new = adding?.folder.key
+        let list = jobs
+        let worker = Task.detached(priority: .utility) { [weak self] () throws -> [Found] in
+            var results: [Found] = []
+            var before = 0
+            for (folder, known) in list {
+                try Task.checkCancellation()
+                let old = known.map { ($0.tracks, $0.date) } ?? (folder.key == new ? nil : Snapshot.restore(folder.key).map { ($0.tracks, $0.date) })
+                if !scan.contains(folder.key), let old {
+                    results.append(Found(folder: folder, tracks: old.0, date: old.1, saved: true, trouble: nil))
+                    continue
+                }
+                let base = before
+                do {
+                    let found = try Indexer.scan(folder) { [weak self] n in
+                        Task { @MainActor in
+                            guard let self, self.operation == ticket, self.scanning else { return }
+                            self.count = base + n
+                        }
+                    }
+                    if found.tracks.isEmpty && folder.key != OwnFolder.key {
+                        if folder.key == new { throw AccessIssue.nothing }
+                        if let old, !old.0.isEmpty { throw AccessIssue.empty(folder.url.lastPathComponent) }
+                    }
+                    before += found.tracks.count
+                    try Task.checkCancellation()
+                    let saved = (try? PropertyListEncoder().encode(found).write(to: Snapshot.destination(folder.key), options: .atomic)) != nil
+                    results.append(Found(folder: folder, tracks: found.tracks, date: found.date, saved: saved, trouble: nil))
+                } catch {
+                    // A new folder that can't be read isn't added. An old one keeps the songs it had.
+                    if error is CancellationError || folder.key == new { throw error }
+                    results.append(Found(folder: folder, tracks: old?.0 ?? [], date: old?.1 ?? Date(), saved: true, trouble: error.localizedDescription))
                 }
             }
-            try Task.checkCancellation()
-            let library = Catalogue(sorted: found.tracks)
-            try Task.checkCancellation()
-            let saved: Bool
-            do {
-                let data = try PropertyListEncoder().encode(found)
-                try Task.checkCancellation()
-                try data.write(to: Snapshot.destination(scope.key), options: .atomic)
-                saved = true
-            } catch { saved = false }
-            return (library, found.date, saved, opening(library))
+            return results
         }
         work = Task {
-            defer { if operation == ticket { scanning = false; work = nil; readAlbums() } }
             do {
-                let (library, stamp, saved, ready) = try await withTaskCancellationHandler(operation: {
-                    try await worker.value
-                }, onCancel: { worker.cancel() })
+                let results = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
                 guard operation == ticket else { return }
-                var bookmarkWarning = false
-                if !cached || needsBookmarkRefresh {
-                    do {
-                        try save(scope)
-                        needsBookmarkRefresh = false
-                    } catch {
-                        // The current grant is usable even when the provider refuses a bookmark.
-                        needsBookmarkRefresh = true
-                        defaults.removeObject(forKey: "folder")
-                        bookmarkWarning = true
-                    }
+                if let adding { follow(adding.source) }
+                for key in parts.keys where !there.contains(key) { parts[key] = nil }
+                for found in results {
+                    let mark = book.followed.first { $0.key == found.folder.key }?.mark ?? ""
+                    parts[found.folder.key] = Part(folder: found.folder, mark: mark, tracks: found.tracks, date: found.date)
                 }
-                root = scope
-                titles = useTitles ? ready : nil
-                tagsSaved = false
-                retryFailed = !cached
-                catalogue = library
-                date = stamp
-                arrange()
-                favourites = Set(defaults.stringArray(forKey: "stars-"+scope.key) ?? [])
-                lists = defaults.data(forKey: "lists-"+scope.key).flatMap { try? JSONDecoder().decode([Mix].self, from: $0) } ?? []
-                if bookmarkWarning {
-                    problem = "Music is ready. This folder couldn’t be remembered. Choose it again when you next open Mizzle."
-                } else if !saved { problem = "Music is ready, but the index couldn’t be saved. Check free space." }
+                retryFailed = !scan.isEmpty
+                if let trouble = results.compactMap(\.trouble).first { problem = trouble }
+                else if results.contains(where: { !$0.saved }) { problem = "Music is ready, but the index couldn’t be saved. Check free space." }
+                assemble(ticket)
             } catch {
-                if operation == ticket && !Task.isCancelled { problem = error.localizedDescription }
+                guard operation == ticket else { return }
+                scanning = false
+                work = nil
+                if !(error is CancellationError) { problem = error.localizedDescription }
+                readAlbums()
             }
         }
     }
+
+    /// Records a new folder, with the playlists it had when it was the only one.
+    private func follow(_ source: Source) {
+        let top = Set((book.followed + book.known).filter { $0.mark == "" }.flatMap { first in
+            (parts[first.key]?.tracks ?? []).compactMap { $0.path.split(separator: "/").first.map(String.init) }
+        })
+        let first = book.key.isEmpty
+        let bring = book.follow(source, avoiding: top)
+        if first { readLists() }
+        if bring, let mark = book.followed.first(where: { $0.key == source.key })?.mark {
+            favourites.formUnion((defaults.stringArray(forKey: "stars-" + source.key) ?? []).map { Source.path(mark, $0) })
+            for var list in decode([Mix].self, "lists-" + source.key) ?? [] {
+                list.paths = list.paths.map { Source.path(mark, $0) }
+                lists.append(list)
+            }
+            defaults.set(Array(favourites), forKey: "stars-" + book.key)
+            defaults.set(try? JSONEncoder().encode(lists), forKey: "lists-" + book.key)
+        }
+        saveBook()
+    }
+
+    /// Puts the followed folders together as one library.
+    private func assemble(_ ticket: UUID) {
+        let ready = book.followed.compactMap { parts[$0.key] }
+        let next = MusicRoot(key: book.key, parts: ready)
+        let wanted = useTitles
+        work = Task {
+            let (library, index) = await Task.detached(priority: .userInitiated) { () -> (Catalogue, TitleIndex?) in
+                let library = Catalogue(sorted: ready.flatMap { part in part.tracks.map { $0.marked(part.mark) } })
+                return (library, wanted ? AlbumReader.opening(ready, library) : nil)
+            }.value
+            guard operation == ticket else { return }
+            folders = book.followed.map { FolderRow(id: $0.key, name: $0.name, tracks: parts[$0.key]?.tracks.count) }
+            indexed = ready.map(\.date).max()
+            root = next
+            titles = useTitles ? index : nil
+            tagsSaved = false
+            catalogue = library
+            date = Date()
+            arrange()
+            scanning = false
+            work = nil
+            readAlbums()
+        }
+    }
+
     func star(_ t: Track) {
         guard let root else { return }
         if !favourites.insert(t.path).inserted { favourites.remove(t.path) }

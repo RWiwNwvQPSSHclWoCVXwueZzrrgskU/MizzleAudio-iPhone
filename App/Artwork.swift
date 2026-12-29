@@ -107,7 +107,8 @@ actor Artwork {
     func load(_ tracks: [Track], root: MusicRoot, stamp: Date, large: Bool = false, preferEmbedded: Bool = false) async -> UIImage? {
         guard let first = tracks.first else { return nil }
         let edge = large ? 900 : 360
-        let token = "\(root.key)|\(stamp.timeIntervalSince1970)|\(first.revision)|\(edge)" + (preferEmbedded ? "|tag" : "")
+        let part = root.part(of: first)
+        let token = "\(part?.folder.key ?? root.key)|\((part?.date ?? stamp).timeIntervalSince1970)|\(first.revision)|\(edge)" + (preferEmbedded ? "|tag" : "")
         if let image = memory.object(forKey: token as NSString) { return image }
         if absent.contains(token) || Task.isCancelled { return nil }
         await acquire()

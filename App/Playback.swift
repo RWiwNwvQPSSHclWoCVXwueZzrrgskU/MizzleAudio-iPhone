@@ -32,6 +32,39 @@ private func coordinatedFile(_ track: Track, _ root: MusicRoot) throws -> AVAudi
     return file
 }
 
+/// Midnight's levelling. Quiet parts come up and loud parts come down, then sudden peaks are caught before they can crackle.
+private struct Leveller {
+    let comp = Self.unit(kAudioUnitSubType_DynamicsProcessor)
+    let limiter = Self.unit(kAudioUnitSubType_PeakLimiter)
+
+    private static func unit(_ kind: OSType) -> AVAudioUnitEffect {
+        AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+            componentType: kAudioUnitType_Effect, componentSubType: kind,
+            componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
+    }
+    /// nil when iOS can't use these with this kind of file. Midnight then plays with its bass and treble alone.
+    init?(_ format: AVAudioFormat) {
+        do {
+            for unit in [comp.auAudioUnit, limiter.auAudioUnit] {
+                try unit.inputBusses[0].setFormat(format)
+                try unit.outputBusses[0].setFormat(format)
+            }
+        } catch { return nil }
+        // The Mac's threshold, room and timing for Midnight, with more level given back because the preamp is lower here.
+        set(comp, kDynamicsProcessorParam_Threshold, -26)
+        set(comp, kDynamicsProcessorParam_HeadRoom, 5.4)
+        set(comp, kDynamicsProcessorParam_AttackTime, 0.01)
+        set(comp, kDynamicsProcessorParam_ReleaseTime, 0.25)
+        set(comp, kDynamicsProcessorParam_OverallGain, 9)
+        set(limiter, kLimiterParam_AttackTime, 0.002)
+        set(limiter, kLimiterParam_DecayTime, 0.05)
+        set(limiter, kLimiterParam_PreGain, 0)
+    }
+    private func set(_ unit: AVAudioUnitEffect, _ id: AudioUnitParameterID, _ value: Float) {
+        AudioUnitSetParameter(unit.audioUnit, id, kAudioUnitScope_Global, 0, value, 0)
+    }
+}
+
 // A single graph for the current track. Keep both EQ units under the per-unit band limit.
 private final class Graph {
     let engine = AVAudioEngine()
@@ -46,9 +79,14 @@ private final class Graph {
     private var scheduled: Int64 = 0
     private let format: AVAudioFormat
     private let fader: Fader
+    /// Only there in Midnight, so ordinary listening goes through nothing extra.
+    private let leveller: Leveller?
+    private let midnight: Bool
     var rate: Double { format.sampleRate }
-    init(_ file: AVAudioFile, seconds: Double, sound: Sound) throws {
+    init(_ file: AVAudioFile, seconds: Double, sound: Sound, midnight: Bool) throws {
         let format = file.processingFormat
+        self.midnight = midnight
+        leveller = midnight ? Leveller(format) : nil
         self.format = format
         files = [file]
         let first = min(file.length-1, Int64(max(0,seconds) * format.sampleRate))
@@ -67,9 +105,18 @@ private final class Graph {
         engine.attach(source)
         engine.attach(low)
         engine.attach(high)
-        engine.connect(source, to: low, format: format)
+        if let leveller {
+            engine.attach(leveller.comp)
+            engine.attach(leveller.limiter)
+            engine.connect(source, to: leveller.comp, format: format)
+            engine.connect(leveller.comp, to: low, format: format)
+            engine.connect(high, to: leveller.limiter, format: format)
+            engine.connect(leveller.limiter, to: engine.mainMixerNode, format: format)
+        } else {
+            engine.connect(source, to: low, format: format)
+            engine.connect(high, to: engine.mainMixerNode, format: format)
+        }
         engine.connect(low, to: high, format: format)
-        engine.connect(high, to: engine.mainMixerNode, format: format)
         for (i,band) in bands.enumerated() {
             band.filterType = i == 0 ? .lowShelf : (i == 23 ? .highShelf : .parametric)
             band.frequency = min(Sound.frequencies[i],Float(rate)*0.45)
@@ -93,7 +140,9 @@ private final class Graph {
         fader.rise(over: startFrame == 0 ? 0.01 : 0.12)
     }
     /// Whether this player can go straight on to another file without restarting the sound hardware.
-    func suits(_ file: AVAudioFile) -> Bool { file.processingFormat == format && engine.isRunning }
+    func suits(_ file: AVAudioFile, midnight: Bool) -> Bool {
+        midnight == self.midnight && file.processingFormat == format && engine.isRunning
+    }
     func reload(_ file: AVAudioFile, seconds: Double, sound: Sound) {
         source.stop()
         files = [file]
@@ -178,9 +227,30 @@ final class Player: NSObject, ObservableObject {
     }
     @Published private(set) var sleepAt: Date?
     @Published private(set) var sleepAfterSong = false
-    @Published var sound = Sound() {
+    /// Midnight has its own bass, treble and preamp. Turning it off brings the usual ones back.
+    @Published var midnight = UserDefaults.standard.bool(forKey: "midnight") {
         didSet {
-            graph?.apply(sound)
+            guard midnight != oldValue else { return }
+            UserDefaults.standard.set(midnight, forKey: "midnight")
+            // Fades out, changes over, and carries on from the same moment.
+            if playing || loading { start(at: graph?.time().map { min($0, duration) } ?? clock.seconds) }
+        }
+    }
+    @Published private var night = Sound.midnight {
+        didSet {
+            graph?.apply(heard)
+            UserDefaults.standard.set(try? JSONEncoder().encode(night), forKey: "nightTone")
+        }
+    }
+    private var heard: Sound { midnight ? night : sound }
+    /// What the equaliser page shows and changes.
+    var tone: Sound {
+        get { heard }
+        set { if midnight { night = newValue } else { sound = newValue } }
+    }
+    @Published private var sound = Sound() {
+        didSet {
+            graph?.apply(heard)
             UserDefaults.standard.set(try? JSONEncoder().encode(sound), forKey: "tone")
         }
     }
@@ -216,6 +286,8 @@ final class Player: NSObject, ObservableObject {
         super.init()
         if let data = UserDefaults.standard.data(forKey: "tone"),
            let saved = try? JSONDecoder().decode(Sound.self, from: data), saved.valid { sound = saved }
+        if let data = UserDefaults.standard.data(forKey: "nightTone"),
+           let saved = try? JSONDecoder().decode(Sound.self, from: data), saved.valid { night = saved }
         configureCommands()
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(interruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
@@ -446,10 +518,21 @@ final class Player: NSObject, ObservableObject {
         tags = Tags()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
+    /// The folders have changed. Songs lined up from now on may be in a new one.
+    func adopt(_ next: MusicRoot?) {
+        if let next, root?.key == next.key { root = next }
+    }
+    /// Some songs are leaving the library. Stops only if one of them is playing.
+    func forget(_ gone: (Track) -> Bool) {
+        guard let track else { return }
+        if gone(track) { clear() } else { lineup.drop(gone); queueChanged() }
+    }
     /// Back to how a new installation sounds.
     func startAgain() {
         clear()
         stopSleep()
+        midnight = false
+        night = .midnight
         sound = Sound()
         repeatMode = .off
         noGap = true
@@ -476,7 +559,7 @@ final class Player: NSObject, ObservableObject {
                     await old.quiet()
                     guard !Task.isCancelled, self.generation == ticket else { return }
                 }
-                let reuse = self.resting?.suits(file) == true
+                let reuse = self.resting?.suits(file, midnight: self.midnight) == true
                 if !reuse { self.resting?.close(); self.resting = nil }
                 if !reuse { do {
                     try self.session.setCategory(.playback, mode: .default)
@@ -489,10 +572,10 @@ final class Player: NSObject, ObservableObject {
                 self.format = Self.describe(track, file)
                 let graph: Graph
                 if reuse, let old = self.resting {
-                    old.reload(file, seconds: min(seconds,self.duration), sound: self.sound)
+                    old.reload(file, seconds: min(seconds,self.duration), sound: self.heard)
                     graph = old
                     self.resting = nil
-                } else { graph = try Graph(file, seconds: min(seconds,self.duration), sound: self.sound) }
+                } else { graph = try Graph(file, seconds: min(seconds,self.duration), sound: self.heard, midnight: self.midnight) }
                 self.graph = graph
                 graph.begin { [weak self] in self?.finished(ticket) }
                 self.loading = false

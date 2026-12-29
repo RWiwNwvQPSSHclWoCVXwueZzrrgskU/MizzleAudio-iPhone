@@ -6,6 +6,9 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
     let bytes: Int64
     let modified: Double
     var id: String { path }
+    func marked(_ mark: String) -> Track {
+        mark.isEmpty ? self : Track(path: Source.path(mark, path), bytes: bytes, modified: modified)
+    }
     var folder: String { (path as NSString).deletingLastPathComponent }
     var title: String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension }
     var album: String { folder.isEmpty ? "Loose tracks" : (folder as NSString).lastPathComponent }
@@ -146,6 +149,13 @@ struct SavedTags: Codable, Sendable {
     mutating func record(_ revision: String, _ tag: AlbumTag?) {
         if let tag { tags[revision] = tag; failed.remove(revision) }
         else if tags[revision] == nil { failed.insert(revision) }
+    }
+    /// The same tags, for the songs as they are named in the whole library.
+    func marked(_ tracks: [Track], _ mark: String) -> [String: AlbumTag] {
+        if mark.isEmpty { return tags }
+        var next: [String: AlbumTag] = [:]
+        for track in tracks { if let tag = tags[track.revision] { next[track.marked(mark).revision] = tag } }
+        return next
     }
     /// Enough is known to open straight into albums while the last few are read.
     func ready(for tracks: [Track]) -> Bool {
@@ -380,6 +390,13 @@ struct Lineup: Sendable {
         queue += songs
         original += songs
     }
+    /// Takes out every song that `gone` picks. The song playing now must not be one of them.
+    mutating func drop(_ gone: (Track) -> Bool) {
+        guard let now = current, !gone(now) else { return }
+        index = queue[..<index].reduce(0) { $0 + (gone($1) ? 0 : 1) }
+        queue.removeAll(where: gone)
+        original.removeAll(where: gone)
+    }
     /// Only songs still to come can be taken out.
     mutating func remove(at position: Int) {
         guard position > index, queue.indices.contains(position) else { return }
@@ -450,14 +467,141 @@ enum CoverTint {
     }
 }
 
-/// The folders chosen before, newest first, so going back to one brings its playlists with it.
+/// One music folder. `mark` goes in front of its songs' paths, so that two folders can't be confused.
+/// The first folder has an empty mark, which keeps playlists made before 0.3 working. nil means it was never given one.
 struct Source: Codable, Equatable, Sendable {
     var key: String
     var bookmark: Data
     var name: String
-    static let most = 8
-    static func adding(_ source: Source, to list: [Source]) -> [Source] {
-        Array(([source] + list.filter { $0.key != source.key }).prefix(most))
+    var mark: String? = nil
+
+    static func path(_ mark: String, _ path: String) -> String { mark.isEmpty ? path : mark + "/" + path }
+}
+
+/// The folders being followed, and the ones that were before, so going back to one brings its playlists with it.
+struct FolderBook: Codable, Equatable, Sendable {
+    /// Favourites, playlists and the queue are kept under this name.
+    var key = ""
+    var followed: [Source] = []
+    var known: [Source] = []
+    static let most = 12
+
+    init() {}
+    /// Moves from versions before 0.3, which followed one folder at a time.
+    init(current: Source?, remembered: [Source]) {
+        if var current {
+            current.mark = ""
+            key = current.key
+            followed = [current]
+        }
+        known = remembered.filter { $0.key != current?.key }
+    }
+
+    var keys: [String] { ([key] + (followed + known).map(\.key)).filter { !$0.isEmpty } }
+
+    /// Starts following a folder and gives it a mark. Returns true when its old playlists still need bringing over.
+    mutating func follow(_ source: Source, avoiding taken: Set<String>) -> Bool {
+        var next = source
+        let before = (followed + known).first { $0.key == source.key }
+        let others = (followed + known).filter { $0.key != source.key }
+        let isNew = before?.mark == nil
+        if let mark = before?.mark { next.mark = mark }
+        else if key.isEmpty || !others.contains(where: { $0.mark == "" }) { next.mark = "" }
+        else {
+            let clean = source.name.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = clean.isEmpty || clean == "." || clean == ".." ? "Music" : clean
+            let used = Set(others.compactMap(\.mark)).union(taken)
+            var mark = base, n = 2
+            while used.contains(mark) { mark = "\(base) \(n)"; n += 1 }
+            next.mark = mark
+        }
+        if key.isEmpty { key = source.key }
+        if let i = followed.firstIndex(where: { $0.key == next.key }) { followed[i] = next } else { followed.append(next) }
+        known.removeAll { $0.key == next.key }
+        return isNew && key != next.key
+    }
+    mutating func unfollow(_ key: String) {
+        guard let i = followed.firstIndex(where: { $0.key == key }) else { return }
+        known.insert(followed.remove(at: i), at: 0)
+        // The first folder is never forgotten, because its songs have no mark to tell them apart.
+        while known.count > FolderBook.most, let old = known.lastIndex(where: { $0.mark != "" }) { known.remove(at: old) }
+    }
+    /// Which folder a song is in, and its path there.
+    static func owner(of path: String, marks: [String]) -> (index: Int, path: String)? {
+        for (i, mark) in marks.enumerated() where !mark.isEmpty && path.hasPrefix(mark + "/") {
+            return (i, String(path.dropFirst(mark.count + 1)))
+        }
+        return marks.firstIndex(of: "").map { ($0, path) }
+    }
+    enum Overlap { case none, same, inside, around }
+    static func overlap(_ new: String, with old: String) -> Overlap {
+        if new == old { return .same }
+        if new.hasPrefix(old + "/") { return .inside }
+        return old.hasPrefix(new + "/") ? .around : .none
+    }
+}
+
+/// The space the app has. On an open iPhone Duo there's room for the library and the player together.
+struct Room: Equatable, Sendable {
+    var width: Double = 0        // between the safe edges
+    var leading: Double = 0
+    var trailing: Double = 0
+    var all: Double { width + leading + trailing }
+    var isWide: Bool { all >= 600 }
+    /// Half the display, so the two sides meet at the fold, less whatever the system keeps along that edge.
+    func half(onLeft: Bool) -> Double { max(0, all / 2 - (onLeft ? leading : trailing)) }
+}
+/// What an open iPhone Duo shows.
+enum Spread: String, Sendable {
+    case albums, split, player
+    /// The player can't fill the screen when there's nothing in it.
+    func shown(hasSong: Bool) -> Spread { self == .player && !hasSong ? .split : self }
+}
+
+/// The few tunes that come with the app. They're copied into Mizzle's own folder, as ordinary files that can be deleted.
+enum Samples {
+    static let folder = "Sample Music"
+
+    private static func files(in source: URL) -> [String] {
+        let fm = FileManager.default
+        return (fm.subpaths(atPath: source.path) ?? []).filter {
+            var isFolder: ObjCBool = false
+            return fm.fileExists(atPath: source.appendingPathComponent($0).path, isDirectory: &isFolder) && !isFolder.boolValue
+                && Track.formats.contains(($0 as NSString).pathExtension.lowercased())
+        }
+    }
+    static func add(from source: URL, to place: URL) throws {
+        let fm = FileManager.default
+        for name in files(in: source) {
+            let target = place.appendingPathComponent(folder).appendingPathComponent(name)
+            if fm.fileExists(atPath: target.path) { continue }
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: source.appendingPathComponent(name), to: target)
+        }
+    }
+    /// A quick look, for deciding whether to offer the button.
+    static func any(from source: URL, in place: URL) -> Bool {
+        files(in: source).contains { FileManager.default.fileExists(atPath: place.appendingPathComponent(folder).appendingPathComponent($0).path) }
+    }
+    /// The sample files that are still there, and still ours: the same name and the same contents.
+    static func left(from source: URL, in place: URL) -> [URL] {
+        files(in: source).compactMap { name in
+            let target = place.appendingPathComponent(folder).appendingPathComponent(name)
+            return FileManager.default.contentsEqual(atPath: source.appendingPathComponent(name).path, andPath: target.path) ? target : nil
+        }
+    }
+    /// Deletes only those files, then any folders that leaves empty. Music somebody added beside them stays.
+    static func remove(from source: URL, in place: URL) throws {
+        let fm = FileManager.default
+        let home = place.appendingPathComponent(folder)
+        for file in left(from: source, in: place) {
+            try fm.removeItem(at: file)
+            var above = file.deletingLastPathComponent()
+            while above.path.hasPrefix(home.path), (try? fm.contentsOfDirectory(atPath: above.path))?.allSatisfy({ $0 == ".DS_Store" }) == true {
+                try fm.removeItem(at: above)
+                above.deleteLastPathComponent()
+            }
+        }
     }
 }
 
@@ -700,6 +844,21 @@ enum EQPreset: String, CaseIterable, Identifiable {
 }
 
 extension Sound {
+    /// For listening late: deep bass and bright treble that still come through quietly, with the level turned down.
+    static let midnight: Sound = {
+        var night = Sound()
+        night.enabled = true
+        night.trim = -2
+        night.gains = frequencies.map { f in
+            // Deep bass below 60 Hz, gone by 220 Hz. Treble from 3 kHz, all of it by 10 kHz.
+            let x = log2(Double(f))
+            let bass = min(1, max(0, (log2(220.0) - x) / log2(220.0 / 60)))
+            let treble = min(1, max(0, (x - log2(3000.0)) / log2(10000.0 / 3000)))
+            return ((bass * 4.5 + treble * 4) * 2).rounded() / 2
+        }
+        return night
+    }()
+
     // Keep the 0.1.0 save format. A name describes the curve, independent of bypass and trim.
     var preset: EQPreset? { EQPreset.allCases.first { $0.gains == gains } }
 

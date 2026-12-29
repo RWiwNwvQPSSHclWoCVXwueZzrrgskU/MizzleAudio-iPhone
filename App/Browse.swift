@@ -121,7 +121,30 @@ struct ArtistView: View {
     }
 }
 
+/// Shown in place of the albums when there's nothing to play.
+struct EmptyLibrary: View {
+    @EnvironmentObject private var library: Library
+    @Binding var picker: Bool
+    var body: some View {
+        let away = library.awayCount > 0
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: away ? "externaldrive.badge.questionmark" : "music.note").font(.largeTitle).foregroundStyle(.secondary)
+            Text(away ? "Your music isn’t connected" : "No music yet").font(.title3.bold())
+            Text(away ? "Plug the drive back in, then try again. Your playlists are safe." : "Add a folder that has music in it, from this iPhone or a USB drive.")
+                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            if away { Button("Try again") { library.rescan() }.buttonStyle(.borderedProminent).foregroundStyle(.black) }
+            Button("Add a music folder") { picker = true }.buttonStyle(.bordered)
+            Spacer()
+        }
+        .padding(.horizontal, 30)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct Browser: View {
+    @Binding var picker: Bool
+    @EnvironmentObject private var stage: Stage
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @State private var query = ""
@@ -166,6 +189,11 @@ struct Browser: View {
                 Button { player.play(all,root:library.root,stamp:library.date,shuffle:true) }
                 label: { Label("Shuffle library",systemImage:"shuffle") }
             }
+            if stage.wide && stage.spread == .albums {
+                ToolbarItem(placement:.topBarTrailing) {
+                    Button { stage.show(.split) } label: { Label("Show the player",systemImage:"rectangle.split.2x1") }
+                }
+            }
         }
         .searchable(text:$query,placement:.navigationBarDrawer(displayMode:.always),prompt:"Artist, album or filename")
         .task(id: SearchKey(text: query, grouped: library.shelf.titled, albums: library.shelf.albums.count)) {
@@ -190,6 +218,8 @@ struct Browser: View {
             else if results.isEmpty && albumResults.isEmpty { ContentUnavailableView.search(text:query) }
             else if showSongs { TrackList(songs:results) }
             else { AlbumGrid(albums:albumResults).id("found") }
+        } else if all.isEmpty && !library.scanning {
+            EmptyLibrary(picker:$picker)
         } else if mode == 3 {
             TrackList(songs:all)
         } else if library.shelf.albums.isEmpty {
@@ -271,8 +301,10 @@ struct TrackList: View {
 
 struct AlbumView: View {
     let album: Album
+    @EnvironmentObject private var stage: Stage
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
         List {
             VStack(spacing:12) {
@@ -286,6 +318,9 @@ struct AlbumView: View {
             }.frame(maxWidth:.infinity).padding(.vertical,12).listRowSeparator(.hidden).listRowBackground(Color.clear)
             ForEach(album.songs) { song in SongRow(song:song,songs:album.songs).listRowBackground(Color.clear) }
         }.listStyle(.plain).navigationBarTitleDisplayMode(.inline).skinned()
+        // On an open iPhone Duo, choosing a cover brings in the player. Going back to all the covers closes the album.
+        .onAppear { if stage.spread == .albums { stage.show(.split) } }
+        .onChange(of:stage.spread) { _, next in if next == .albums && stage.wide { dismiss() } }
     }
     private func play(_ shuffle: Bool) {
         player.play(album.songs,root:library.root,stamp:library.date,shuffle:shuffle)
@@ -329,7 +364,7 @@ struct MixView: View {
         let songs = paths.compactMap { library.catalogue.byPath[$0] }
         VStack {
             if paths.count > songs.count {
-                Text("\(paths.count - songs.count) unavailable in this index").font(.caption).foregroundStyle(.secondary)
+                Text("\(paths.count - songs.count) not in your library right now").font(.caption).foregroundStyle(.secondary)
             }
             if songs.isEmpty { ContentUnavailableView("No songs yet",systemImage:"music.note.list") }
             else { TrackList(songs:songs) }

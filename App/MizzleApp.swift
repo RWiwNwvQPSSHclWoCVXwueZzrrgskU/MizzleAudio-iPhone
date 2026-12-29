@@ -1,18 +1,55 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Which layout an open iPhone Duo is using. Nothing here matters on a smaller screen.
+@MainActor
+final class Stage: ObservableObject {
+    @Published var room = Room()
+    @Published var tall = true
+    @Published private(set) var spread = Spread(rawValue: UserDefaults.standard.string(forKey: "spread") ?? "") ?? .split
+    @Published var playerOnLeft = UserDefaults.standard.bool(forKey: "playerOnLeft") {
+        didSet { UserDefaults.standard.set(playerOnLeft, forKey: "playerOnLeft") }
+    }
+    var wide: Bool { room.isWide && tall }
+    func show(_ next: Spread) {
+        guard next != spread else { return }
+        UserDefaults.standard.set(next.rawValue, forKey: "spread")
+        withAnimation(.easeInOut(duration: 0.25)) { spread = next }
+    }
+    func startAgain() {
+        playerOnLeft = false
+        show(.split)
+    }
+}
+
+/// iPhones stay upright. An open iPhone Duo can be turned any way.
+final class Turning: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        guard let traits = window?.traitCollection else { return .portrait }
+        return traits.horizontalSizeClass == .regular && traits.verticalSizeClass == .regular ? .all : .portrait
+    }
+    @MainActor static func update() {
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows { window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
+        }
+    }
+}
+
 @main
 @MainActor
 struct MizzleApp: App {
     @StateObject private var library = Library()
     @StateObject private var player = Player()
     @StateObject private var look = Look()
+    @StateObject private var stage = Stage()
+    @UIApplicationDelegateAdaptor(Turning.self) private var turning
     var body: some Scene {
         WindowGroup {
             Home()
                 .environmentObject(library)
                 .environmentObject(player)
                 .environmentObject(look)
+                .environmentObject(stage)
                 .preferredColorScheme(.dark)
         }
     }
@@ -22,18 +59,25 @@ struct Home: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var look: Look
+    @EnvironmentObject private var stage: Stage
     @Environment(\.scenePhase) private var phase
+    @Environment(\.verticalSizeClass) private var tallness
+    @Environment(\.horizontalSizeClass) private var wideness
     @State private var picker = false
     @State private var full = false
     @State private var tab = 0
     @State private var message: String?
+    private var spread: Spread { stage.spread.shown(hasSong: player.track != nil) }
+    private var beside: Bool { stage.wide && spread == .split }
     var body: some View {
         Group {
             if library.root == nil {
                 Welcome(picker: $picker)
             } else {
+                // The two sides change places by turning the row around, so the library keeps its place.
+                HStack(spacing: 0) {
                 TabView(selection: $tab) {
-                    stack { Browser() }
+                    stack { Browser(picker:$picker) }
                         .tabItem { Label("Library", systemImage:"square.grid.2x2.fill") }.tag(0)
                     stack { Collections() }
                         .tabItem { Label("Playlists",systemImage:"music.note.list") }.tag(1)
@@ -42,21 +86,51 @@ struct Home: View {
                     stack { Options(picker:$picker) }
                         .tabItem { Label("Settings",systemImage:"gearshape.fill") }.tag(3)
                 }
-                .id(library.date)
+                .id(library.root?.key)
+                .environment(\.horizontalSizeClass, beside ? .compact : wideness)
+                .environment(\.layoutDirection, .leftToRight)
+                .accessibilityHidden(stage.wide && spread == .player)
+                if beside {
+                    PlayingView(place: .beside)
+                        .frame(width: stage.room.half(onLeft: stage.playerOnLeft))
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+                }
+                .environment(\.layoutDirection, stage.playerOnLeft && beside ? .rightToLeft : .leftToRight)
+                .overlay { if stage.wide && spread == .player { PlayingView(place: .full).transition(.opacity) } }
             }
         }
+        .background {
+            GeometryReader { geo in
+                let now = Room(width: geo.size.width, leading: geo.safeAreaInsets.leading, trailing: geo.safeAreaInsets.trailing)
+                Color.clear
+                    .onAppear { stage.room = now }
+                    .onChange(of: now) { _, next in stage.room = next }
+            }
+        }
+        .onAppear { stage.tall = tallness != .compact }
+        .onChange(of: tallness) { _, next in stage.tall = next != .compact }
+        .onChange(of: stage.wide) { _, wide in
+            Turning.update()
+            // Opening or closing the phone carries on with the same thing.
+            if wide {
+                if full { full = false; if spread == .albums { stage.show(.split) } }
+            } else if spread == .player { stage.show(.split); full = true }
+        }
+        .onChange(of: stage.spread) { _, next in if next == .albums && stage.wide { tab = 0 } }
         .tint(look.accent)
         .onAppear { library.start() }
         .onReceive(player.$cover) { look.take($0) }
-        .onChange(of: phase) { _, next in if next != .active { player.savePlace() } }
+        .onChange(of: phase) { _, next in if next != .active { player.savePlace() } else { library.reconnect() } }
         .onChange(of: library.date) { _, date in
+            player.adopt(library.root)
             player.restore(library.catalogue.byPath, root: library.root, stamp: date)
         }
         .onChange(of: library.root?.key) { previous, next in
             if previous != nil && previous != next { player.clear(); tab = 0; full = false }
         }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.folder], allowsMultipleSelection:false) { result in
-            do { if let url = try result.get().first { library.choose(url) } }
+            do { if let url = try result.get().first { library.add(url) } }
             catch { message = error.localizedDescription }
         }
         .sheet(isPresented:$full) { PlayingView().presentationDragIndicator(.visible) }
@@ -70,7 +144,9 @@ struct Home: View {
         // The page ends where the player bar begins, so the last row can always be reached.
         VStack(spacing:0) {
             NavigationStack { content() }
-            if player.track != nil { MiniPlayer { full = true } }
+            if player.track != nil && !beside {
+                MiniPlayer { if stage.wide { stage.show(.split) } else { full = true } }
+            }
         }
     }
 }
@@ -91,6 +167,7 @@ struct ScanStatus: View {
 struct Welcome: View {
     @EnvironmentObject private var library: Library
     @Binding var picker: Bool
+    @State private var guide = false
     var body: some View {
         ZStack {
             LinearGradient(colors:[Color(red:0.07,green:0.15,blue:0.25),.black],startPoint:.topLeading,endPoint:.bottomTrailing)
@@ -105,16 +182,48 @@ struct Welcome: View {
                 Spacer()
                 if library.scanning { ScanStatus() }
                 else {
-                    Text("Choose your music folder in Files. For nPlayer, look in On My iPhone and select the folder containing your albums.")
+                    Text("Choose the folder that holds your music. It can be anywhere in Files, on this iPhone or on a USB drive.")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     Button { picker = true } label: {
                         Label("Choose music folder",systemImage:"folder.fill").font(.headline)
                             .frame(maxWidth:.infinity).padding(.vertical,9)
                     }.buttonStyle(.borderedProminent).foregroundStyle(.black)
+                    Button { if !library.addOwnFolder() { guide = true } } label: {
+                        Text("No music folder yet? Use Mizzle’s own").font(.subheadline.weight(.semibold))
+                            .frame(maxWidth:.infinity).padding(.vertical,6)
+                    }
                     Label("Plays in place. Your files stay untouched.",systemImage:"lock.fill")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }.padding(28).padding(.bottom,22)
+        }
+        .sheet(isPresented: $guide) { FolderGuide() }
+    }
+}
+
+/// How to put music in Mizzle's own folder.
+struct FolderGuide: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("From this iPhone") {
+                    Text("Open Files, tap Browse, then On My iPhone. Copy your albums into the Mizzle Audio folder.")
+                }
+                Section("From a Mac") {
+                    Text("Connect your iPhone and choose it in the Finder’s sidebar. Click Files, then drag your albums onto Mizzle Audio.")
+                }
+                Section {
+                    Text("Then come back here and tap Rescan music folders in Settings.")
+                }
+                Section {
+                    Label("If you delete Mizzle Audio from your iPhone, the music in this folder is deleted with it. Keep another copy.",
+                          systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+            }
+            .navigationTitle("Mizzle’s own folder")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
         }
     }
 }
@@ -134,10 +243,13 @@ struct Options: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var look: Look
+    @EnvironmentObject private var stage: Stage
     @Binding var picker: Bool
     @State private var confirmRefresh = false
-    @State private var confirmFolder = false
     @State private var confirmReset = false
+    @State private var removing: FolderRow?
+    @State private var confirmSamples = false
+    @State private var guide = false
     var body: some View {
         Form {
             Group { sections }.listRowBackground(look.surface)
@@ -154,29 +266,77 @@ struct Options: View {
             } header: { Text("Playback") } footer: {
                 Text("Live albums and mixes run straight on where the files allow it. Songs with different sample rates still have a short gap.")
             }
-            Section("Music folder") {
-                Label(library.root?.url.lastPathComponent ?? "",systemImage:"folder.fill")
+            Section {
+                ForEach(library.folders) { folder in
+                    HStack(spacing: 12) {
+                        Image(systemName: folder.isOwn ? "iphone" : "folder.fill")
+                            .foregroundStyle(folder.tracks == nil ? Color.secondary : look.accent).frame(width: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(folder.isOwn ? "Mizzle’s own folder" : folder.name).lineLimit(1)
+                            Text(folder.tracks.map { $0 == 1 ? "1 track" : "\($0.formatted()) tracks" } ?? "Not connected")
+                                .font(.caption).foregroundStyle(folder.tracks == nil ? Color.orange : Color.secondary)
+                        }
+                        Spacer()
+                        Button { removing = folder } label: {
+                            Image(systemName: "minus.circle.fill").font(.title3).foregroundStyle(Color.red)
+                                .frame(width: 44, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(library.scanning)
+                        .accessibilityLabel("Remove \(folder.name)")
+                    }
+                }
+                if library.folders.isEmpty { Text("No folders yet").foregroundStyle(.secondary) }
+                if library.scanning { ScanStatus() }
+                else {
+                    Button("Add a music folder") { picker = true }
+                    if !library.followsOwn {
+                        Button("Add Mizzle’s own folder") { if !library.addOwnFolder() { guide = true } }
+                    }
+                    Button("Rescan music folders") { library.rescan() }.disabled(library.folders.isEmpty)
+                }
+            } header: { Text("Music folders") } footer: {
+                Text("Mizzle shows the music from all of these together. Removing one doesn’t delete any files.")
+            }
+            .confirmationDialog("Stop following \(removing?.name ?? "this folder")?",
+                                isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                                titleVisibility: .visible) {
+                if let folder = removing {
+                    Button("Remove from Mizzle", role: .destructive) {
+                        player.forget { library.holds($0, in: folder.id) }
+                        library.remove(folder.id)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Its songs leave your library, but the files stay where they are. If you add the folder again, its favourites and playlist songs come back.")
+            }
+            .sheet(isPresented: $guide) { FolderGuide() }
+            if library.followsOwn && !library.scanning {
+                Section("Mizzle’s own folder") {
+                    Button("How to add your music") { guide = true }
+                    if library.hasSamples {
+                        Button("Delete the sample music", role: .destructive) { confirmSamples = true }
+                            .confirmationDialog("Delete the sample music?", isPresented: $confirmSamples, titleVisibility: .visible) {
+                                Button("Delete", role: .destructive) {
+                                    player.forget { library.holds($0, in: OwnFolder.key) && $0.path.contains(Samples.folder + "/") }
+                                    library.removeSamples()
+                                }
+                                Button("Cancel", role: .cancel) {}
+                            } message: {
+                                Text("Only the tunes that came with Mizzle are deleted. Your own music stays.")
+                            }
+                    }
+                }
+            }
+            Section("Library") {
                 LabeledContent("Tracks",value:library.catalogue.tracks.count.formatted())
                 if let titles = library.titles {
                     LabeledContent("Albums",value:titles.albums.count.formatted())
                 }
                 LabeledContent("Album folders",value:library.catalogue.albums.count.formatted())
                 LabeledContent("Music size",value:ByteCountFormatter.string(fromByteCount:library.catalogue.size,countStyle:.file))
-                if let date = library.date { LabeledContent("Indexed",value:date.formatted(date:.abbreviated,time:.shortened)) }
-                if library.scanning { ScanStatus() }
-                else {
-                    Button("Rescan music folder") { library.rescan() }
-                    Button("Choose another folder") { confirmFolder = true }
-                        .confirmationDialog("Switch to another music folder?", isPresented: $confirmFolder, titleVisibility: .visible) {
-                            Button("Choose folder") {
-                                // Let this message close before Files opens.
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { picker = true }
-                            }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text("Its albums replace the ones you see now. Your music files stay where they are. Playlists and favourites belong to each folder, and come back when you choose it again.")
-                        }
-                }
+                if let date = library.indexed { LabeledContent("Last scanned",value:date.formatted(date:.abbreviated,time:.shortened)) }
             }
             Section("Albums") {
                 Picker("Group by", selection: Binding(get: { library.useTitles }, set: { library.setGrouping($0) })) {
@@ -197,7 +357,7 @@ struct Options: View {
                             Button("Refresh album tags") { library.refreshTags() }
                             Button("Cancel", role: .cancel) {}
                         } message: {
-                            Text("You only need this if albums look wrong. Rescan music folder already picks up new and changed songs.")
+                            Text("You only need this if albums look wrong. Rescan music folders already picks up new and changed songs.")
                         }
                 }
                 if let index = library.titles {
@@ -214,7 +374,7 @@ struct Options: View {
             }
             Section("About this library") {
                 Text("Search matches folders and file names. In album title view it also matches album and artist tags.")
-                Text("Rescan after adding or moving music. Newest goes by each file’s date. Playlists and favourites refer to paths in the selected folder. Keep the original app and folder on your phone.")
+                Text("Rescan after adding or moving music. Newest goes by each file’s date. Playlists and favourites go by where each song is, so moving or renaming files takes them out.")
                 Text("The music stays in place. Only the index, artwork cache and your settings are stored here.")
             }.font(.subheadline).foregroundStyle(.secondary)
             Section {
@@ -223,6 +383,7 @@ struct Options: View {
                         Button("Erase and start again", role: .destructive) {
                             player.startAgain()
                             look.skin = .mizzle
+                            stage.startAgain()
                             library.startAgain()
                         }
                         Button("Cancel", role: .cancel) {}
@@ -231,7 +392,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.1.8")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.4.1")
             }
     }
 }

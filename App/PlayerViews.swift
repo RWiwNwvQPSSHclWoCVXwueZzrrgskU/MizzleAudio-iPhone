@@ -92,66 +92,124 @@ private struct Scrub: View {
 }
 
 struct PlayingView: View {
+    /// Over the library on a phone, or beside it or instead of it on an open iPhone Duo.
+    enum Place { case sheet, beside, full }
+    var place = Place.sheet
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var library: Library
+    @EnvironmentObject private var stage: Stage
     @Environment(\.dismiss) private var dismiss
     @State private var queueVisible = false
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                if let image = player.cover {
-                    Image(uiImage:image).resizable().scaledToFill()
-                        .frame(width:geo.size.width,height:geo.size.height).clipped().blur(radius:65).opacity(0.32)
+            if player.track == nil && place != .sheet { nothing }
+            else if place == .full && geo.size.width > geo.size.height {
+                // The cover on one side of the fold, everything else on the other.
+                let left = stage.room.half(onLeft:true)
+                HStack(spacing:0) {
+                    cover(min(left-48,geo.size.height-48)).frame(width:left,height:geo.size.height)
+                    ScrollView {
+                        VStack(spacing:22) { header; details }
+                            .padding(.horizontal,28).padding(.vertical,20)
+                            .frame(minHeight:geo.size.height)
+                    }
                 }
-                LinearGradient(colors:[.clear,.black.opacity(0.85)],startPoint:.top,endPoint:.bottom)
+            } else {
                 ScrollView {
                     VStack(spacing:18) {
-                        HStack {
-                            Button { dismiss() } label: { Image(systemName:"chevron.down").frame(width:44,height:44) }
-                                .accessibilityLabel("Close player")
-                            Spacer()
-                            Text("NOW PLAYING").font(.caption.bold()).tracking(2)
-                            Spacer()
-                            Button { queueVisible = true } label: { Image(systemName:"list.bullet").frame(width:44,height:44) }
-                                .accessibilityLabel("Up next")
-                        }.tint(.white)
-                        Cover().frame(width:min(geo.size.width-60,max(185,geo.size.height-432)))
-                            .clipShape(RoundedRectangle(cornerRadius:19,style:.continuous)).shadow(radius:22,y:12)
-                        VStack(spacing:5) {
-                            Text(player.title).font(.title2.bold()).lineLimit(2)
-                            if !player.artist.isEmpty { Text(player.artist).font(.headline).foregroundStyle(look.accent) }
-                            Text(player.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                        }.multilineTextAlignment(.center)
-                        Scrub(clock:player.clock,duration:player.duration,seek:player.seek).id(player.track?.id)
-                        controls
-                        HStack {
-                            Image(systemName:"speaker.fill")
-                            Volume().frame(height:26).offset(y:4)
-                            Image(systemName:"speaker.wave.3.fill")
-                        }.foregroundStyle(.secondary).font(.caption)
-                        HStack {
-                            RoutePicker(accent:look.accent).frame(width:44,height:44)
-                            Spacer()
-                            Text(player.format).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            Spacer()
-                            sleepMenu
-                            if let current = player.track {
-                                Button { library.star(current) } label: {
-                                    Image(systemName:library.favourites.contains(current.path) ? "heart.fill" : "heart")
-                                        .font(.title2).frame(width:44,height:44)
-                                }.accessibilityLabel("Toggle favourite")
-                            }
-                        }
+                        header
+                        cover(min(geo.size.width-60,max(185,geo.size.height-432)))
+                        details
                     }.padding(.horizontal,24).padding(.vertical,20)
                 }
             }
         }
-        .background { look.backdrop.ignoresSafeArea() }
-        .background(Color(red:0.082,green:0.09,blue:0.11))
+        .background {
+            ZStack {
+                Color(red:0.082,green:0.09,blue:0.11)
+                look.backdrop
+                if let image = player.cover {
+                    Color.clear.overlay { Image(uiImage:image).resizable().scaledToFill().blur(radius:65).opacity(0.32) }.clipped()
+                }
+                LinearGradient(colors:[.clear,.black.opacity(0.85)],startPoint:.top,endPoint:.bottom)
+            }.ignoresSafeArea()
+        }
         .tint(look.accent)
         .sheet(isPresented:$queueVisible) { QueueView() }
-        .onChange(of:player.error) { _, error in if error != nil { dismiss() } }
+        .onChange(of:player.error) { _, error in if error != nil && place == .sheet { dismiss() } }
+    }
+    private var nothing: some View {
+        VStack(spacing:16) {
+            header
+            Spacer()
+            Image("MizzleMark").resizable().frame(width:84,height:84).clipShape(RoundedRectangle(cornerRadius:20,style:.continuous))
+            Text("Nothing playing").font(.title3.bold())
+            Text("Choose an album or a song to start.").font(.callout).foregroundStyle(.secondary)
+            Spacer()
+        }.padding(.horizontal,24).padding(.vertical,20).frame(maxWidth:.infinity,maxHeight:.infinity)
+    }
+    private func key(_ name: String, _ symbol: String, _ act: @escaping () -> Void) -> some View {
+        Button(action:act) { Image(systemName:symbol).frame(width:40,height:44).contentShape(Rectangle()) }.accessibilityLabel(name)
+    }
+    private var header: some View {
+        HStack(spacing:0) {
+            switch place {
+            case .sheet: key("Close player","chevron.down") { dismiss() }
+            case .beside:
+                key("Show all albums","square.grid.2x2") { stage.show(.albums) }
+                key("Swap sides","arrow.left.arrow.right") { withAnimation(.easeInOut(duration:0.25)) { stage.playerOnLeft.toggle() } }
+            case .full: key("Show all albums","square.grid.2x2") { stage.show(.albums) }
+            }
+            Spacer(minLength:4)
+            Text("NOW PLAYING").font(.caption.bold()).tracking(2).lineLimit(1).minimumScaleFactor(0.6)
+            Spacer(minLength:4)
+            if place == .beside && player.track != nil {
+                key("Fill the screen","arrow.up.left.and.arrow.down.right") { stage.show(.player) }
+            }
+            if place == .full { key("Show the library","rectangle.split.2x1") { stage.show(.split) } }
+            key("Up next","list.bullet") { queueVisible = true }
+        }.tint(.white)
+    }
+    @ViewBuilder private func cover(_ side: CGFloat) -> some View {
+        let art = Cover().frame(width:max(0,side))
+            .clipShape(RoundedRectangle(cornerRadius:19,style:.continuous)).shadow(radius:22,y:12)
+        if place == .sheet { art }
+        else {
+            Button { stage.show(place == .full ? .split : .player) } label: { art }.buttonStyle(.plain)
+                .accessibilityLabel(place == .full ? "Show the library" : "Fill the screen")
+        }
+    }
+    @ViewBuilder private var details: some View {
+        VStack(spacing:5) {
+            Text(player.title).font(.title2.bold()).lineLimit(2)
+            if !player.artist.isEmpty { Text(player.artist).font(.headline).foregroundStyle(look.accent) }
+            Text(player.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+        }.multilineTextAlignment(.center)
+        Scrub(clock:player.clock,duration:player.duration,seek:player.seek).id(player.track?.id)
+        controls
+        HStack {
+            Image(systemName:"speaker.fill")
+            Volume().frame(height:26).offset(y:4)
+            Image(systemName:"speaker.wave.3.fill")
+        }.foregroundStyle(.secondary).font(.caption)
+        HStack {
+            RoutePicker(accent:look.accent).frame(width:44,height:44)
+            Spacer()
+            Text(player.format).font(.caption.monospaced()).foregroundStyle(.secondary)
+            Spacer()
+            Button { player.midnight.toggle() } label: {
+                Image(systemName:player.midnight ? "moon.stars.fill" : "moon.stars").font(.title2).frame(width:44,height:44)
+                    .foregroundStyle(player.midnight ? look.accent : Color.secondary)
+            }.accessibilityLabel(player.midnight ? "Midnight on" : "Midnight off")
+            sleepMenu
+            if let current = player.track {
+                Button { library.star(current) } label: {
+                    Image(systemName:library.favourites.contains(current.path) ? "heart.fill" : "heart")
+                        .font(.title2).frame(width:44,height:44)
+                }.accessibilityLabel("Toggle favourite")
+            }
+        }
     }
     private var sleepMenu: some View {
         let on = player.sleepAt != nil || player.sleepAfterSong
@@ -170,7 +228,7 @@ struct PlayingView: View {
                 }
             }
         } label: {
-            Image(systemName:on ? "moon.fill" : "moon").font(.title2).frame(width:44,height:44)
+            Image(systemName:"timer").font(.title2).frame(width:44,height:44)
                 .foregroundStyle(on ? look.accent : Color.secondary)
         }.accessibilityLabel(on ? "Sleep timer on" : "Sleep timer")
     }

@@ -7,12 +7,20 @@ struct ToneControls: View {
     var body: some View {
         ScrollView {
             VStack(spacing:18) {
-                Toggle("Equaliser", isOn:$player.sound.enabled).font(.headline)
-                presetMenu
+                VStack(alignment:.leading,spacing:6) {
+                    Toggle(isOn:$player.midnight) { Label("Midnight",systemImage:"moon.stars.fill") }.font(.headline)
+                    Text(player.midnight ? "Deep bass and bright treble, with quiet parts brought up and loud parts held back. Changes here belong to Midnight. Switch it off for your usual sound."
+                                         : "For late listening. Deep bass and bright treble, with quiet parts brought up and loud parts held back. Your usual sound comes back when you switch it off.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }.padding(14).background(look.surface,in:RoundedRectangle(cornerRadius:16))
+                if !player.midnight {
+                    Toggle("Equaliser", isOn:$player.tone.enabled).font(.headline)
+                    presetMenu
+                }
                 HStack(alignment:.bottom,spacing:3) {
                     ForEach(0..<24,id:\.self) { i in
                         GeometryReader { geo in
-                            let gain = player.sound.gains[i]
+                            let gain = player.tone.gains[i]
                             let height = abs(gain)*3+2
                             Capsule().fill(i/8 == group ? look.accent : Color.secondary.opacity(0.45))
                                 .frame(height:CGFloat(height)).offset(y:CGFloat(gain > 0 ? 39-height : 38))
@@ -31,11 +39,11 @@ struct ToneControls: View {
                     }
                 }
                 Divider()
-                Toggle("Auto headroom",isOn:$player.sound.autoHeadroom)
+                Toggle("Auto headroom",isOn:$player.tone.autoHeadroom)
                 HStack {
                     Text("Preamp").font(.subheadline)
-                    Slider(value:$player.sound.trim,in: -12...0,step:0.5)
-                    Text(String(format:"%.1f dB",Double(player.sound.preamp))).font(.caption.monospacedDigit())
+                    Slider(value:$player.tone.trim,in: -12...0,step:0.5)
+                    Text(String(format:"%.1f dB",Double(player.tone.preamp))).font(.caption.monospacedDigit())
                 }
                 Text("Auto headroom turns the music down just enough for the boosts, so loud parts don’t crackle. Start with a low listening volume.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -46,16 +54,16 @@ struct ToneControls: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Reset") {
-                    player.sound = Sound()
+                    player.tone = player.midnight ? .midnight : Sound()
                     group = 0
                 }
-                .accessibilityHint("Turns the equaliser off, flattens all bands and restores the preamp and auto headroom.")
+                .accessibilityHint(player.midnight ? "Puts Midnight back to how it came." : "Turns the equaliser off, flattens all bands and restores the preamp and auto headroom.")
             }
         }
     }
 
     private var presetMenu: some View {
-        let current = player.sound.preset
+        let current = player.tone.preset
         return Menu {
             Section("Party mixes") {
                 presetButtons([.party, .techno, .dance], current: current)
@@ -83,7 +91,7 @@ struct ToneControls: View {
     private func presetButtons(_ presets: [EQPreset], current: EQPreset?) -> some View {
         ForEach(presets) { preset in
             Button {
-                player.sound = player.sound.applying(preset)
+                player.tone = player.tone.applying(preset)
             } label: {
                 if current == preset {
                     Label(preset.rawValue, systemImage: "checkmark")
@@ -97,10 +105,10 @@ struct ToneControls: View {
     private func band(_ i: Int) -> some View {
         HStack(spacing:10) {
             Text(Sound.label(i)).frame(width:46,alignment:.trailing)
-            Slider(value:Binding(get:{ player.sound.gains[i] },set:{ player.sound.gains[i] = $0 }),
+            Slider(value:Binding(get:{ player.tone.gains[i] },set:{ player.tone.gains[i] = $0 }),
                    in: -12...12,step:0.5).accessibilityLabel("\(Int(Sound.frequencies[i])) Hz")
-            Button { player.sound.gains[i] = 0 } label: {
-                Text(String(format:"%+.1f",player.sound.gains[i])).frame(width:48,height:40)
+            Button { player.tone.gains[i] = 0 } label: {
+                Text(String(format:"%+.1f",player.tone.gains[i])).frame(width:48,height:40)
             }.accessibilityLabel("Reset \(Sound.label(i)) Hz")
         }.font(.callout.monospacedDigit())
     }

@@ -131,13 +131,79 @@ func findAlbums(_ words: String) -> [String] {
 check(findAlbums("haim") == ["One"] && findAlbums("two") == ["Two"] && findAlbums("nothing").isEmpty, "Search finds albums by artist and title")
 check(findAlbums("1") == ["One","Two"] && findAlbums("P/One/2") == ["One"], "Search finds the album a song is on")
 
-// Remembered folders
-func folder(_ k: String, _ n: String = "") -> Source { Source(key: k, bookmark: Data(), name: n) }
-var known: [Source] = []
-for i in 0..<10 { known = Source.adding(folder("\(i)"), to: known) }
-check(known.map(\.key) == ["9","8","7","6","5","4","3","2"], "Remember the last eight folders")
-known = Source.adding(folder("5", "again"), to: known)
-check(known.count == 8 && known[0].name == "again" && known.filter { $0.key == "5" }.count == 1, "A folder chosen again isn't listed twice")
+// Several folders
+func folder(_ k: String, _ n: String = "Music", _ mark: String? = nil) -> Source { Source(key: k, bookmark: Data([1]), name: n, mark: mark) }
+struct OldSource: Codable { var key: String; var bookmark: Data; var name: String }
+let oldFolders = try JSONEncoder().encode([OldSource(key: "own", bookmark: Data(), name: "Mizzle Audio"), OldSource(key: "K", bookmark: Data([1]), name: "Music 3580")])
+let kept2 = try JSONDecoder().decode([Source].self, from: oldFolders)
+var book = FolderBook(current: kept2[1], remembered: kept2)
+check(book.key == "K" && book.followed.map(\.key) == ["K"] && book.followed[0].mark == "" && book.known.map(\.key) == ["own"], "The old folder keeps its place, and its playlists")
+check(book.follow(kept2[0], avoiding: []) && book.followed.map { $0.mark ?? "?" } == ["", "Mizzle Audio"] && book.known.isEmpty, "A remembered folder brings its playlists over")
+check(!book.follow(folder("own", "Mizzle Audio"), avoiding: []) && book.followed.count == 2, "Playlists are only brought over once")
+_ = book.follow(folder("U", "Mizzle Audio"), avoiding: [])
+_ = book.follow(folder("V", "A/B"), avoiding: ["A-B"])
+check(book.followed.map { $0.mark ?? "?" } == ["", "Mizzle Audio", "Mizzle Audio 2", "A-B 2"], "Folders with the same name are told apart")
+book.unfollow("K")
+_ = book.follow(folder("W", "New"), avoiding: [])
+check(book.followed.last?.mark == "New" && book.known.map(\.key) == ["K"] && book.key == "K", "The first folder's place is kept for it")
+check(!book.follow(folder("K", "Music 3580"), avoiding: []) && book.followed.last?.mark == "", "It comes back to the same place")
+for i in 0..<30 { _ = book.follow(folder("x\(i)", "x"), avoiding: []); if i == 0 { book.unfollow("K") }; book.unfollow("x\(i)") }
+check(book.known.count == FolderBook.most && book.known.contains { $0.key == "K" } && Set(book.keys).count == book.keys.count - 1, "Old folders are forgotten in the end, but not the first")
+var fresh = FolderBook(current: nil, remembered: kept2)
+check(!fresh.follow(folder("K", "Music 3580"), avoiding: []) && fresh.key == "K" && fresh.followed[0].mark == "" && fresh.known.map(\.key) == ["own"], "Starting from the welcome screen, the first folder chosen comes first")
+check(try JSONDecoder().decode(FolderBook.self, from: JSONEncoder().encode(book)) == book, "The list of folders is saved")
+func owner(_ p: String) -> String { FolderBook.owner(of: p, marks: ["", "USB", "USB 2"]).map { "\($0.index):\($0.path)" } ?? "none" }
+check(owner("USB/A/1.mp3") == "1:A/1.mp3" && owner("USB 2/A/1.mp3") == "2:A/1.mp3" && owner("A/USB/1.mp3") == "0:A/USB/1.mp3", "Find the folder a song is in")
+check(FolderBook.owner(of: "A/1.mp3", marks: ["USB"]) == nil, "A song from a folder that's gone has no owner")
+check(FolderBook.overlap("/a/b", with: "/a/b") == .same && FolderBook.overlap("/a/b/c", with: "/a/b") == .inside
+      && FolderBook.overlap("/a", with: "/a/b") == .around && FolderBook.overlap("/a/bc", with: "/a/b") == .none, "Notice folders inside each other")
+var carried = SavedTags()
+let plain = track("Haim/One/1.mp3")
+carried.record(plain.revision, AlbumTag(title: "One", artist: "Haim"))
+check(carried.marked([plain], "USB")[plain.marked("USB").revision]?.artist == "Haim" && carried.marked([plain], "").count == 1 && plain.marked("") == plain, "Saved tags follow the songs, with nothing read again")
+let both2 = Catalogue(sorted: [plain, plain.marked("USB")])
+check(both2.byPath.count == 2 && both2.albums.count == 2, "The same album in two folders is kept apart")
+
+// Midnight
+let late = Sound.midnight
+check(late.valid && late.enabled && late.gains[0] == 4.5 && late.gains[23] == 4, "Midnight has deep bass and high treble")
+check(late.gains[9...12].allSatisfy { $0 == 0.0 }, "And leaves voices alone")
+check(Double(late.preamp) <= -late.peak - 2 && late.preamp >= -14, "Its preamp makes room for the boosts, then comes down further")
+
+// iPhone Duo
+check(!Room(width: 402).isWide && !Room(width: 440).isWide && Room(width: 669).isWide && Room(width: 800, trailing: 71).isWide, "Side by side only when there's room")
+let open = Room(width: 800, leading: 0, trailing: 71)
+check(open.half(onLeft: false) == 364.5 && open.width - open.half(onLeft: false) == 435.5, "The two sides meet at the fold")
+check(open.half(onLeft: true) == 435.5, "And still do when they swap")
+check(Room().half(onLeft: true) == 0, "Never a negative width")
+check(Spread.player.shown(hasSong: false) == .split && Spread.player.shown(hasSong: true) == .player && Spread.albums.shown(hasSong: false) == .albums, "The player only fills the screen with a song in it")
+
+// Sample music
+let fm = FileManager.default
+let lab = fm.temporaryDirectory.appendingPathComponent("mizzle-checks-" + UUID().uuidString)
+let pack = lab.appendingPathComponent("pack"), house = lab.appendingPathComponent("house")
+try fm.createDirectory(at: pack.appendingPathComponent("A/One"), withIntermediateDirectories: true)
+try fm.createDirectory(at: pack.appendingPathComponent("B/Two"), withIntermediateDirectories: true)
+try fm.createDirectory(at: house, withIntermediateDirectories: true)
+for name in ["A/One/1.m4a", "A/One/2.m4a", "B/Two/1.flac", "B/Two/notes.txt"] { try Data(name.utf8).write(to: pack.appendingPathComponent(name)) }
+func there(_ name: String) -> Bool { fm.fileExists(atPath: house.appendingPathComponent(name).path) }
+try Samples.add(from: pack, to: house)
+check(there("Sample Music/A/One/2.m4a") && there("Sample Music/B/Two/1.flac") && !there("Sample Music/B/Two/notes.txt"), "Samples go in their own folder")
+check(Samples.any(from: pack, in: house) && Samples.left(from: pack, in: house).count == 3, "Samples are recognised")
+try Data("mine".utf8).write(to: house.appendingPathComponent("Sample Music/A/One/mine.mp3"))
+try Data("changed".utf8).write(to: house.appendingPathComponent("Sample Music/A/One/2.m4a"))
+try fm.createDirectory(at: house.appendingPathComponent("My Album"), withIntermediateDirectories: true)
+try Data("mine".utf8).write(to: house.appendingPathComponent("My Album/1.m4a"))
+try Samples.remove(from: pack, in: house)
+check(!there("Sample Music/A/One/1.m4a") && !there("Sample Music/B"), "Samples can be deleted")
+check(there("Sample Music/A/One/mine.mp3") && there("Sample Music/A/One/2.m4a") && there("My Album/1.m4a"), "Nobody's own music is deleted")
+try fm.removeItem(at: house.appendingPathComponent("Sample Music"))
+try Samples.add(from: pack, to: house)
+try Samples.remove(from: pack, in: house)
+check(!there("Sample Music") && there("My Album/1.m4a"), "An empty sample folder goes too")
+try Samples.remove(from: pack, in: house)
+check(there("My Album") && !Samples.any(from: pack, in: house), "Deleting twice is harmless")
+try? fm.removeItem(at: lab)
 
 // Queue
 let q = (1...5).map { track("Q/\($0).mp3") }
@@ -169,6 +235,11 @@ fewer[q[3].path] = nil
 check(Lineup(kept, place: spot, songs: fewer) == nil, "Start fresh when the song itself has gone")
 spot.index = 0
 check(Lineup(kept, place: spot, songs: lookup)?.index == 3, "Find the song when the saved position is out of step")
+var dropping = Lineup(q, start: q[2], shuffle: false)
+dropping.drop { $0 == q[0] || $0 == q[3] }
+check(dropping.current == q[2] && dropping.index == 1 && dropping.queue == [q[1], q[2], q[4]] && dropping.original == dropping.queue, "Removing a folder leaves the song playing")
+dropping.drop { $0 == q[2] }
+check(dropping.queue.count == 3, "The song playing isn't pulled out from under itself")
 line = Lineup(q, start: nil, shuffle: true)
 spot = Lineup.Place(key: "k", path: line.queue[2].path, index: 2, seconds: 0, duration: 0)
 let backShuffled = Lineup(line.saved, place: spot, songs: lookup)
