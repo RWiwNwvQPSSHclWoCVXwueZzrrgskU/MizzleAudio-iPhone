@@ -3,11 +3,17 @@ import AVKit
 import MediaPlayer
 
 struct Cover: View {
-    @EnvironmentObject private var look: Look
     @EnvironmentObject private var player: Player
+    var body: some View { Picture(art:player.cover) }
+}
+
+/// A square cover, or Mizzle's mark when there isn't one.
+struct Picture: View {
+    let art: UIImage?
+    @EnvironmentObject private var look: Look
     var body: some View {
         look.surface.aspectRatio(1, contentMode:.fit).overlay {
-            if let art = player.cover { Image(uiImage:art).resizable().scaledToFill() }
+            if let art { Image(uiImage:art).resizable().scaledToFill() }
             else { Image("MizzleMark").resizable().scaledToFit() }
         }.clipped()
     }
@@ -17,7 +23,11 @@ struct MiniPlayer: View {
     var open: () -> Void
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var player: Player
+    @EnvironmentObject private var link: MacLink
     var body: some View {
+        if link.onMac { MacBar(open:open) } else { phone }
+    }
+    private var phone: some View {
         VStack(spacing:0) {
             Divider()
             HStack(spacing:10) {
@@ -40,12 +50,7 @@ struct MiniPlayer: View {
                     .accessibilityLabel("Next track")
             }.buttonStyle(.plain).padding(.horizontal,14).padding(.vertical,9)
         }
-        .background {
-            ZStack {
-                Color.black
-                look.accent.opacity(look.skin == .mizzle || look.skin == .black ? 0.1 : 0.17)
-            }.ignoresSafeArea()
-        }
+        .barBackground()
     }
 }
 
@@ -69,7 +74,7 @@ struct Volume: UIViewRepresentable {
     func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
-private struct Scrub: View {
+struct Scrub: View {
     @ObservedObject var clock: PlayClock
     let duration: Double
     let seek: (Double) -> Void
@@ -121,13 +126,22 @@ struct PlayingView: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var stage: Stage
+    @EnvironmentObject private var link: MacLink
     @Environment(\.dismiss) private var dismiss
     @State private var queueVisible = false
     @State private var adding: Adding?
     @State private var inspecting: Track?
     var body: some View {
         GeometryReader { geo in
-            if player.track == nil && place != .sheet { nothing }
+            if link.onMac {
+                ScrollView {
+                    VStack(spacing:18) {
+                        header
+                        MacPanel(side:min(420,min(geo.size.width-60,max(185,geo.size.height-432))))
+                    }.padding(.horizontal,24).padding(.vertical,20)
+                }
+            }
+            else if player.track == nil { nothing }
             else if place == .full && geo.size.width > geo.size.height {
                 // The cover on one side of the fold, everything else on the other.
                 let left = stage.room.half(onLeft:true)
@@ -143,7 +157,7 @@ struct PlayingView: View {
                 ScrollView {
                     VStack(spacing:18) {
                         header
-                        cover(min(geo.size.width-60,max(185,geo.size.height-432)))
+                        cover(min(geo.size.width-60,max(185,geo.size.height-(link.mac == nil ? 432 : 482))))
                         details
                     }.padding(.horizontal,24).padding(.vertical,20)
                 }
@@ -153,7 +167,7 @@ struct PlayingView: View {
             ZStack {
                 Color(red:0.082,green:0.09,blue:0.11)
                 look.backdrop
-                if let image = player.cover {
+                if let image = link.onMac ? link.cover : player.cover {
                     Color.clear.overlay { Image(uiImage:image).resizable().scaledToFill().blur(radius:65).opacity(0.32) }.clipped()
                 }
                 LinearGradient(colors:[.clear,.black.opacity(0.85)],startPoint:.top,endPoint:.bottom)
@@ -179,6 +193,12 @@ struct PlayingView: View {
         Button(action:act) { Image(systemName:symbol).frame(width:40,height:44).contentShape(Rectangle()) }.accessibilityLabel(name)
     }
     private var header: some View {
+        VStack(spacing:10) {
+            top
+            if link.mac != nil { PlayingOn() }
+        }
+    }
+    private var top: some View {
         HStack(spacing:0) {
             switch place {
             case .sheet: key("Close player","chevron.down") { dismiss() }
@@ -190,11 +210,12 @@ struct PlayingView: View {
             Spacer(minLength:4)
             Text("NOW PLAYING").font(.caption.bold()).tracking(2).lineLimit(1).minimumScaleFactor(0.6)
             Spacer(minLength:4)
-            if place == .beside && player.track != nil {
+            if place == .beside && (player.track != nil || link.onMac) {
                 key("Fill the screen","arrow.up.left.and.arrow.down.right") { stage.show(.player) }
             }
             if place == .full { key("Show the library","rectangle.split.2x1") { stage.show(.split) } }
-            key("Up next","list.bullet") { queueVisible = true }
+            if link.onMac { Color.clear.frame(width:40,height:44) }
+            else { key("Up next","list.bullet") { queueVisible = true } }
         }.tint(.white)
     }
     @ViewBuilder private func cover(_ side: CGFloat) -> some View {
@@ -231,6 +252,7 @@ struct PlayingView: View {
                     Label("Carried on from \(Scrub.time(from)). Start again?",systemImage:"arrow.counterclockwise").font(.caption.weight(.semibold))
                 }.padding(.top,4)
             }
+            if player.loading, library.showsMac, let track = player.track, let root = library.root { Fetching(song:root.onMac(track)).padding(.top,4) }
         }.multilineTextAlignment(.center)
         Scrub(clock:player.clock,duration:player.duration,seek:player.seek).id(player.track?.id)
         controls
@@ -286,18 +308,10 @@ struct PlayingView: View {
                 .foregroundStyle(on ? look.accent : Color.secondary)
         }.accessibilityLabel(on ? "Sleep timer on" : "Sleep timer")
     }
-    /// Red on every skin, so it's plain to see when it's on.
-    private func onOff(_ symbol: String, _ on: Bool) -> some View {
-        let red = Look.pressed
-        return Image(systemName:symbol).fontWeight(on ? .bold : .regular).frame(width:38,height:38)
-            .foregroundStyle(on ? red : Color.secondary)
-            .background(on ? red.opacity(0.2) : Color.clear,in:Circle())
-            .frame(height:44).contentShape(Rectangle())
-    }
     private var controls: some View {
         HStack {
             Button { player.shuffleQueue() } label: {
-                onOff("shuffle",player.shuffled)
+                OnOff(symbol:"shuffle",on:player.shuffled)
             }.accessibilityLabel(player.shuffled ? "Shuffle on" : "Shuffle off")
             Spacer()
             Button { player.previous() } label: { Image(systemName:"backward.fill").font(.title).frame(height:48) }
@@ -315,7 +329,7 @@ struct PlayingView: View {
                 .accessibilityLabel("Next")
             Spacer()
             Button { player.repeatMode = player.repeatMode.next } label: {
-                onOff(player.repeatMode == .one ? "repeat.1" : "repeat",player.repeatMode != .off)
+                OnOff(symbol:player.repeatMode == .one ? "repeat.1" : "repeat",on:player.repeatMode != .off)
             }.accessibilityLabel("Repeat \(player.repeatMode.rawValue)")
         }.buttonStyle(.plain).font(.title3)
     }
@@ -365,6 +379,7 @@ struct TrackInfo: View {
         .tint(look.accent)
         .task {
             guard let root = library.root else { return }
+            if root.readable(track) == nil { trouble = "This file is on your Mac. Its sound details show here once it’s been played on this iPhone."; return }
             do { facts = try await TrackFacts.read(track,root) }
             catch { trouble = "This file couldn’t be read. Check that its drive is connected." }
         }

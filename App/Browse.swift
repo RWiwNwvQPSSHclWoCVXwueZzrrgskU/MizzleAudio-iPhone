@@ -6,6 +6,7 @@ struct Sleeve: View {
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var library: Library
     @State private var image: UIImage?
+    @State private var shown: String?
     var body: some View {
         look.surface.aspectRatio(1,contentMode:.fit)
             .overlay {
@@ -15,11 +16,12 @@ struct Sleeve: View {
                     Image(systemName:"music.note").font(.title).foregroundStyle(look.accent)
                 }
             }.clipShape(RoundedRectangle(cornerRadius:12,style:.continuous))
-            .task(id:tracks.first?.revision) {
-                image = nil
+            .task(id:"\(library.pictures)|\(tracks.first?.revision ?? "")") {
+                if shown != tracks.first?.revision { image = nil }
+                shown = tracks.first?.revision
                 guard let root = library.root, let date = library.date else { return }
                 let art = await Artwork.shared.load(tracks, root:root, stamp:date, preferEmbedded:preferEmbedded)
-                if !Task.isCancelled { image = art }
+                if !Task.isCancelled && (art != nil || !root.mac) { image = art }
             }
     }
 }
@@ -32,6 +34,7 @@ struct AlbumTile: View {
     private var count: String { album.songs.count == 1 ? "1 song" : "\(album.songs.count) songs" }
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @EnvironmentObject private var keeper: Keeper
     var body: some View {
         NavigationLink(value:Stop.album(album)) {
             if across == 1 {
@@ -46,7 +49,14 @@ struct AlbumTile: View {
                 }.contentShape(Rectangle())
             } else {
             VStack(alignment:.leading,spacing:4) {
-                Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).padding(.bottom,3)
+                Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded)
+                    .overlay(alignment:.bottomTrailing) {
+                        if library.showsMac && !keeper.here.isEmpty && keeper.stage(album.songs) == .all {
+                            Image(systemName:"arrow.down.circle.fill").font(small ? .caption : .body).foregroundStyle(.white)
+                                .shadow(radius:3).padding(7).accessibilityLabel("Kept on this iPhone")
+                        }
+                    }
+                    .padding(.bottom,3)
                 Text(album.title).font(small ? .caption.weight(.semibold) : .subheadline.weight(.semibold)).lineLimit(1)
                 Text(album.artist.isEmpty ? "\(album.songs.count) tracks" : album.artist)
                     .font(small ? .caption2 : .caption).foregroundStyle(.secondary).lineLimit(1)
@@ -63,6 +73,13 @@ struct AlbumTile: View {
                 Label("Add to end of queue",systemImage:"text.line.last.and.arrowtriangle.forward")
             }
             Button { stage.adding = Adding(songs:album.songs,name:album.title) } label: { Label("Add to playlist…",systemImage:"text.badge.plus") }
+            if let root = library.root, root.mac {
+                if keeper.stage(album.songs) == .none {
+                    Button { keeper.keep(album.songs,root:root) } label: { Label("Keep on this iPhone",systemImage:"arrow.down.circle") }
+                } else {
+                    Button(role:.destructive) { keeper.remove(album.songs) } label: { Label("Take off this iPhone",systemImage:"minus.circle") }
+                }
+            }
         }
     }
 }
@@ -144,6 +161,90 @@ struct ArtistView: View {
     }
 }
 
+extension View {
+    /// Albums, artists and genres can be opened from any page in this tab.
+    func opensStops() -> some View {
+        navigationDestination(for:Stop.self) { stop in
+            switch stop {
+            case .album(let album): AlbumView(album:album)
+            case .artist(let artist): ArtistView(artist:artist)
+            case .genre(let genre): GenreView(genre:genre)
+            }
+        }
+    }
+}
+
+struct GenreView: View {
+    let genre: Genre
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var player: Player
+    var body: some View {
+        VStack(spacing:8) {
+            Text(GenreRow.count(genre)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            AlbumGrid(albums:genre.albums,letters:genre.albums.count > 30 ? Letter.stops(genre.albums.map { ($0.title,$0.id) }) : [])
+        }
+        .navigationTitle(genre.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .skinned()
+        .toolbar {
+            ToolbarItem(placement:.topBarTrailing) {
+                Button { player.play(genre.songs,root:library.root,stamp:library.date,shuffle:true) } label: { Label("Shuffle",systemImage:"shuffle") }
+            }
+        }
+    }
+}
+
+struct GenreRow: View {
+    let genre: Genre
+    static func count(_ genre: Genre) -> String {
+        (genre.albums.count == 1 ? "1 album" : "\(genre.albums.count.formatted()) albums") + " · " + (genre.songs.count == 1 ? "1 song" : "\(genre.songs.count.formatted()) songs")
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:3) {
+            Text(genre.name).lineLimit(1)
+            Text(Self.count(genre)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Every genre, in Playlists.
+struct GenresView: View {
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var look: Look
+    @State private var query = ""
+    private var needle: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+    var body: some View {
+        let shelf = library.shelf
+        let shown = needle.isEmpty ? shelf.genres : shelf.genres(for:needle)
+        List {
+            if !library.useTitles {
+                Text("Genres need albums grouped by title. Change Group by in Settings.").foregroundStyle(.secondary).listRowBackground(look.surface)
+            } else if library.showsMac && shelf.unasked > 0 {
+                Text("Update Mizzle Audio on your Mac to see its genres here.").foregroundStyle(.secondary).listRowBackground(look.surface)
+            } else if let done = library.titleProgress {
+                AlbumProgress(done:done,total:library.catalogue.tracks.count).listRowBackground(look.surface)
+                Text("Genres appear when it’s finished. Keep Mizzle open. If you close it, it carries on next time.")
+                    .font(.footnote).foregroundStyle(.secondary).listRowBackground(look.surface)
+                Button("Stop for now") { library.stopRefresh() }.listRowBackground(look.surface)
+            } else if shelf.unasked > shelf.noGenre + shelf.genres.reduce(0,{ $0 + $1.songs.count }) / 20 {
+                Section {
+                    Button("Find genres") { library.findGenres() }.disabled(library.scanning)
+                } footer: {
+                    Text("Mizzle hasn’t looked for genres in \(shelf.unasked.formatted()) of your songs yet. It only needs to do this once, and you can listen while it runs. A big library takes a while.")
+                }.listRowBackground(look.surface)
+            }
+            ForEach(shown) { genre in NavigationLink(value:Stop.genre(genre)) { GenreRow(genre:genre) } }.listRowBackground(look.surface)
+            if needle.isEmpty && !shelf.genres.isEmpty && shelf.noGenre > 0 {
+                Text("\(shelf.noGenre == 1 ? "1 song has" : "\(shelf.noGenre.formatted()) songs have") no genre in \(shelf.noGenre == 1 ? "its" : "their") tags.")
+                    .font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear)
+            }
+        }
+        .navigationTitle("Genres")
+        .skinned()
+        .searchable(text:$query,prompt:"Search genres")
+    }
+}
+
 /// Shown in place of the albums when there's nothing to play.
 struct EmptyLibrary: View {
     @EnvironmentObject private var library: Library
@@ -171,6 +272,8 @@ struct Browser: View {
     @EnvironmentObject private var stage: Stage
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @EnvironmentObject private var link: MacLink
+    @EnvironmentObject private var keeper: Keeper
     @State private var query = ""
     @State private var results: [Track] = []
     @State private var albumResults: [Album] = []
@@ -201,6 +304,16 @@ struct Browser: View {
                     Text("Albums · \(albumResults.count.formatted())").tag(false)
                     Text("Songs · \(results.count.formatted())").tag(true)
                 }.pickerStyle(.segmented).padding(.horizontal)
+                ForEach(library.shelf.genres(for:query).prefix(2)) { genre in
+                    NavigationLink(value:Stop.genre(genre)) {
+                        HStack {
+                            Image(systemName:"guitars.fill").foregroundStyle(look.accent).frame(width:26)
+                            GenreRow(genre:genre)
+                            Spacer()
+                            Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                        }.padding(.horizontal,14).padding(.vertical,8).background(look.surface,in:RoundedRectangle(cornerRadius:12)).contentShape(Rectangle())
+                    }.buttonStyle(.plain).padding(.horizontal)
+                }
             }
             if library.scanning { ScanStatus().padding(.horizontal) }
             else if let done = library.titleProgress {
@@ -232,6 +345,7 @@ struct Browser: View {
     /// The search box, with the buttons beside it. It stretches over them while you type.
     private var searchLine: some View {
         HStack(spacing:10) {
+            if link.mac != nil && !typing { WhichMusic().transition(.opacity) }
             HStack(spacing:8) {
                 Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search music",text:$query)
@@ -253,7 +367,7 @@ struct Browser: View {
                     }
                     key("Forgotten music","archivebox") { digOut() }.disabled(library.shelf.albums.isEmpty)
                     key("Surprise me","dice") { surprise() }.disabled(library.shelf.albums.isEmpty)
-                    key("Shuffle library","shuffle") { player.play(all,root:library.root,stamp:library.date,shuffle:true) }.disabled(all.isEmpty)
+                    key("Shuffle library","shuffle") { player.play(away ? all.filter { keeper.here.contains($0.path) } : all,root:library.root,stamp:library.date,shuffle:true) }.disabled(all.isEmpty)
                 }
                 .padding(.horizontal,4).background(look.surface,in:Capsule()).transition(.opacity)
             }
@@ -284,15 +398,18 @@ struct Browser: View {
     /// Plays an album that's never been played. Once they all have been, one that hasn't been heard for the longest.
     private func digOut() {
         let on = player.track
-        let albums = library.plays.forgotten(library.shelf.albums.filter { album in !album.songs.contains { $0.id == on?.id } })
+        let albums = library.plays.forgotten(library.shelf.albums.filter { album in reachable(album) && !album.songs.contains { $0.id == on?.id } })
         guard let album = albums.randomElement() else { return }
         player.play(album.songs,root:library.root,stamp:library.date)
     }
+    /// Away from the Mac, only what's kept here can play.
+    private var away: Bool { library.showsMac && !link.onMac && link.phase != .ready && !keeper.here.isEmpty }
+    private func reachable(_ album: Album) -> Bool { !away || keeper.stage(album.songs) == .all }
     /// Plays a whole album picked at random, but not the one that's on.
     private func surprise() {
         let on = player.track
         let albums = library.shelf.albums
-        let others = albums.filter { album in !album.songs.contains { $0.id == on?.id } }
+        let others = albums.filter { album in reachable(album) && !album.songs.contains { $0.id == on?.id } }
         guard let album = others.randomElement() ?? albums.randomElement() else { return }
         player.play(album.songs,root:library.root,stamp:library.date)
     }
@@ -415,6 +532,7 @@ struct SongRow: View {
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
+    @EnvironmentObject private var keeper: Keeper
     var body: some View {
         HStack {
             Button { player.play(songs,start:song,root:library.root,stamp:library.date,list:list) } label: {
@@ -429,6 +547,9 @@ struct SongRow: View {
                     if let plays {
                         Text(plays == 1 ? "1 play" : "\(plays.formatted()) plays").font(.caption.monospacedDigit())
                             .foregroundStyle(look.accent).lineLimit(1).fixedSize()
+                    }
+                    if keeper.here.contains(song.path) && library.showsMac {
+                        Image(systemName:"arrow.down.circle.fill").foregroundStyle(.secondary).font(.caption).accessibilityLabel("Kept on this iPhone")
                     }
                     if library.favourites.contains(song.path) { Image(systemName:"heart.fill").foregroundStyle(look.accent).font(.caption) }
                 }.contentShape(Rectangle())
@@ -481,6 +602,7 @@ struct AlbumView: View {
                         Label("Up next",systemImage:"list.bullet").font(.footnote.weight(.medium)).lineLimit(1).frame(maxWidth:.infinity).frame(height:20)
                     }.disabled(player.track == nil)
                 }.controlSize(.small).buttonStyle(.bordered)
+                if library.showsMac { KeepButton(songs:album.songs) }
             }.frame(maxWidth:.infinity).padding(.vertical,12).listRowSeparator(.hidden).listRowBackground(Color.clear)
             ForEach(album.songs) { song in SongRow(song:song,songs:album.songs).listRowBackground(Color.clear) }
         }.listStyle(.plain).navigationBarTitleDisplayMode(.inline).skinned()
@@ -543,9 +665,11 @@ struct Collections: View {
         List {
             Section {
                 NavigationLink { MixView(kind:.favourites) } label: { Label("Favourites",systemImage:"heart.fill") }
+                NavigationLink { GenresView() } label: { Label("Genres",systemImage:"guitars.fill") }
                 NavigationLink { ContinueView() } label: { Label("Continue listening",systemImage:"play.circle") }
                 NavigationLink { MixView(kind:.recent) } label: { Label("Recently played",systemImage:"clock.arrow.circlepath") }
                 NavigationLink { MixView(kind:.most) } label: { Label("Most played",systemImage:"chart.bar.fill") }
+                if library.showsMac { NavigationLink { KeptView() } label: { Label("Kept on this iPhone",systemImage:"arrow.down.circle.fill") } }
             }.listRowBackground(look.surface)
             Section {
                 ForEach(library.lists) { list in
@@ -727,6 +851,7 @@ struct MixView: View {
                 Text("\(all.count == 1 ? "1 song" : "\(all.count.formatted()) songs") · \(time ?? "adding up the time…")")
                     .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
+            if library.showsMac && !all.isEmpty { KeepButton(songs:all) }
             if paths.count > all.count {
                 Text("\(paths.count - all.count) not in your library right now").font(.caption).foregroundStyle(.secondary)
             }

@@ -38,6 +38,12 @@ final class MusicFolder: @unchecked Sendable {
         borrowed = url.startAccessingSecurityScopedResource()
         guard borrowed || OwnFolder.holds(url) else { throw AccessIssue.noAccess }
     }
+    /// A folder on the Mac. Nothing in it can be opened from here. It only says where things are.
+    init(onMac path: String, key: String) {
+        url = URL(fileURLWithPath: path, isDirectory: true)
+        self.key = key
+        borrowed = false
+    }
     deinit { if borrowed { url.stopAccessingSecurityScopedResource() } }
     func file(_ path: String) -> URL { url.appendingPathComponent(path, isDirectory: false) }
     func bookmark() throws -> Data {
@@ -65,8 +71,17 @@ final class MusicRoot: @unchecked Sendable {
     let key: String
     let parts: [Part]
     private let marks: [String]
-    init(key: String, parts: [Part]) {
+    /// The Mac's library, shown here from its list. Its songs play on the Mac.
+    let mac: Bool
+    /// How long the Mac's songs are, by path.
+    let lengths: [String: Double]
+    /// What the player shows for them, by path.
+    let names: [String: Tags]
+    init(key: String, parts: [Part], mac: Bool = false, lengths: [String: Double] = [:], names: [String: Tags] = [:]) {
         self.key = key
+        self.mac = mac
+        self.lengths = lengths
+        self.names = names
         self.parts = parts
         marks = parts.map(\.mark)
     }
@@ -78,11 +93,57 @@ final class MusicRoot: @unchecked Sendable {
         let first = folder.key == OwnFolder.key ? OwnFolder.name : folder.url.lastPathComponent
         return ([first] + path.split(separator: "/").dropLast().map(String.init)).joined(separator: " › ")
     }
+    /// How the Mac is told which song is meant.
+    func sending(_ track: Track) -> RemoteSong {
+        guard let (i, path) = FolderBook.owner(of: track.path, marks: marks) else { return RemoteSong(path: track.path, folder: "", bytes: track.bytes) }
+        if mac { return RemoteSong(path: parts[i].folder.file(path).path, folder: RemoteSong.onMac, bytes: track.bytes) }
+        return RemoteSong(path: path, folder: parts[i].folder.url.lastPathComponent, bytes: track.bytes)
+    }
+    /// The Mac's own copy, for bringing it over.
+    func onMac(_ track: Track) -> MacSong { MacSong(path: file(track).path, bytes: track.bytes, revision: track.revision) }
+    /// Where the song can be read from right now. nil for one that is still on the Mac.
+    func readable(_ track: Track) -> URL? { mac ? MacSongs.shared.here(onMac(track)) : file(track) }
     func file(_ track: Track) -> URL {
         guard let (i, path) = FolderBook.owner(of: track.path, marks: marks) else {
             return URL(fileURLWithPath: "/nowhere/" + track.path)
         }
         return parts[i].folder.file(path)
+    }
+}
+
+/// The Mac's list, made ready to show.
+struct MacShelf: Sendable {
+    let stamp: String
+    let base: String
+    let tracks: [Track]
+    let tags: [String: AlbumTag]        // by revision, as they are for songs on the iPhone
+    let lengths: [String: Double]
+    let names: [String: Tags]
+    static let file = Store.folder.appendingPathComponent("Mac library.json")
+
+    init(_ data: Data) throws {
+        let list = try JSONDecoder().decode(RemoteShelf.self, from: data)
+        guard list.isSound else { throw RemoteIssue.garbled }
+        stamp = list.stamp
+        base = list.base
+        var tracks: [Track] = [], tags: [String: AlbumTag] = [:], lengths: [String: Double] = [:], names: [String: Tags] = [:]
+        var seen = Set<String>()
+        for i in list.file.indices {
+            let path = list.inside(i)
+            guard Track.safe(path), seen.insert(path).inserted else { continue }
+            let track = Track(path: path, bytes: max(0, list.bytes[i]), modified: Double(list.modified[i]))
+            tracks.append(track)
+            tags[track.revision] = AlbumTag(title: list.albums[list.album[i]], artist: list.artists[list.artist[i]],
+                                            number: list.number[i] > 0 ? list.number[i] : nil,
+                                            genre: list.genre.flatMap { which in list.genres.map { $0[which[i]] } })
+            func some(_ text: String) -> String? { text.isEmpty ? nil : text }
+            names[path] = Tags(title: some(list.title[i]), artist: some(list.artists[list.artist[i]]), album: some(list.albums[list.album[i]]))
+            if list.seconds[i] > 0 { lengths[path] = Double(list.seconds[i]) }
+        }
+        self.tracks = tracks.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        self.tags = tags
+        self.lengths = lengths
+        self.names = names
     }
 }
 
@@ -286,15 +347,25 @@ private enum AlbumReader {
             }
             var number: Int?
             var disc: Int?
+            var genre = ""
             for item in (try? await asset.load(.metadata)) ?? [] {
+                if genre.isEmpty, GenreName.isGenre(item.identifier?.rawValue ?? "") { genre = await kind(item); continue }
                 guard let kind = TagNumber.kind(item.identifier?.rawValue ?? "") else { continue }
                 if kind == .track, number == nil { number = await value(item) }
                 if kind == .disc, disc == nil { disc = await value(item) }
             }
-            return AlbumTag(title: title, artist: artist, number: number, disc: disc)
+            return AlbumTag(title: title, artist: artist, number: number, disc: disc, genre: genre)
         } catch { return nil }
     }
 
+    private static func kind(_ item: AVMetadataItem) async -> String {
+        if let text = (try? await item.load(.stringValue)) ?? nil {
+            let name = GenreName.value(text)
+            if !name.isEmpty { return name }
+        }
+        if let data = (try? await item.load(.dataValue)) ?? nil { return GenreName.value(data) ?? "" }
+        return ""
+    }
     private static func value(_ item: AVMetadataItem) async -> Int? {
         if let text = (try? await item.load(.stringValue)) ?? nil, let n = TagNumber.value(text) { return n }
         if let data = (try? await item.load(.dataValue)) ?? nil { return TagNumber.value(data) }
@@ -316,13 +387,13 @@ private enum AlbumReader {
     }
 
     // Only the scanner mutates the cache. Keep the number of open assets bounded.
-    static func build(_ parts: [Part], library: Catalogue, retry: Bool, refresh: Bool, shown: Bool,
+    static func build(_ parts: [Part], library: Catalogue, retry: Bool, refresh: Bool, genres: Bool, shown: Bool,
                       progress: @Sendable (Int) async -> Void) async throws -> (TitleIndex?, Bool) {
         var tags: [String: AlbumTag] = [:]
         var written = true, changed = false
         var before = 0
         for part in parts {
-            let (found, saved, read) = try await fill(part, retry: retry, refresh: refresh) { [before] in await progress(before + $0) }
+            let (found, saved, read) = try await fill(part, retry: retry, refresh: refresh, genres: genres) { [before] in await progress(before + $0) }
             tags.merge(found.marked(part.tracks, part.mark)) { first, _ in first }
             written = written && saved
             changed = changed || read
@@ -333,12 +404,12 @@ private enum AlbumReader {
     }
 
     /// Reads the tags that are missing from one folder.
-    private static func fill(_ part: Part, retry: Bool, refresh: Bool,
+    private static func fill(_ part: Part, retry: Bool, refresh: Bool, genres: Bool,
                              progress: @Sendable (Int) async -> Void) async throws -> (SavedTags, Bool, Bool) {
         let tracks = part.tracks, root = part.folder
         var cache = saved(tracks, key: root.key)
         try Task.checkCancellation()
-        let pending = cache.pending(tracks, retry: retry, refresh: refresh)
+        let pending = cache.pending(tracks, retry: retry, refresh: refresh, genres: genres)
         if pending.isEmpty { return (cache, true, false) }
         var done = tracks.count - pending.count
         await progress(done)
@@ -436,7 +507,7 @@ final class Library: ObservableObject {
         useTitles = byTitle
         defaults.set(byTitle, forKey: "groupByAlbumTitle")
         cancelAlbums()
-        titles = nil
+        titles = byTitle ? macTitles : nil
         arrange()
         if !scanning { readAlbums() }
     }
@@ -451,23 +522,31 @@ final class Library: ObservableObject {
 
     /// Reads every song's tags again. The albums on screen and the saved tags stay until new ones replace them.
     func refreshTags() {
-        guard useTitles, root != nil, !scanning else { return }
+        guard useTitles, root != nil, !showsMac, !scanning else { return }
         cancelAlbums()
         readAlbums(refresh: true)
     }
     func stopRefresh() { cancelAlbums() }
+    /// Looks for genres in songs that were read before Mizzle kept them. If it's interrupted, it carries on next time.
+    func findGenres() {
+        guard useTitles, root != nil, !showsMac, !scanning else { return }
+        defaults.set(true, forKey: "genres")
+        cancelAlbums()
+        retryFailed = true
+        readAlbums()
+    }
 
     private func readAlbums(refresh: Bool = false) {
-        guard useTitles, let scope = root, albumWork == nil else { return }
+        guard useTitles, !showsMac, let scope = root, albumWork == nil else { return }
         let ticket = albumTicket
         let library = catalogue
         guard !library.tracks.isEmpty else { return }
         let retry = retryFailed
-        let shown = titles != nil
+        let shown = titles != nil, genres = defaults.bool(forKey: "genres")
         retryFailed = false
         refreshing = refresh
         let worker = Task.detached(priority: .utility) { [weak self] in
-            try await AlbumReader.build(scope.parts, library: library, retry: retry, refresh: refresh, shown: shown) { [weak self] value in
+            try await AlbumReader.build(scope.parts, library: library, retry: retry, refresh: refresh, genres: genres, shown: shown) { [weak self] value in
                 await self?.showProgress(value, for: ticket)
             }
         }
@@ -542,15 +621,89 @@ final class Library: ObservableObject {
             book = FolderBook(current: decode(Source.self, "folder"), remembered: decode([Source].self, "folders") ?? [])
             if !book.followed.isEmpty { saveBook() }
         }
+        if defaults.bool(forKey: "showsMac"), FileManager.default.fileExists(atPath: MacShelf.file.path) { showMac(nil); return }
         guard !book.key.isEmpty else { return }
-        readLists()
+        readLists(book.key)
         gather(scan: [])
     }
-    private func readLists() {
-        favourites = Set(defaults.stringArray(forKey: "stars-" + book.key) ?? [])
-        lists = decode([Mix].self, "lists-" + book.key) ?? []
-        plays = PlayLog.load(book.key)
+    private func readLists(_ key: String) {
+        favourites = Set(defaults.stringArray(forKey: "stars-" + key) ?? [])
+        lists = decode([Mix].self, "lists-" + key) ?? []
+        plays = PlayLog.load(key)
     }
+
+    // MARK: The Mac's library
+
+    /// The Mac's list has its own favourites, playlists and history, so the two libraries never mix.
+    private static let macKey = "mac"
+    private var macTitles: TitleIndex?
+    private(set) var macStamp: String?
+    /// Goes up when covers that couldn't be fetched are worth asking for again.
+    @Published private(set) var pictures = 0
+    var showsMac: Bool { root?.mac == true }
+    /// On the way back to this iPhone's own music, when nothing should be saved under the old name.
+    private var leaving: Bool { showsMac && !defaults.bool(forKey: "showsMac") }
+
+    /// Shows the Mac's library from a list that has just arrived, or from the one saved last time.
+    func showMac(_ new: Data?) {
+        stopScan()
+        cancelAlbums()
+        let ticket = operation
+        scanning = true
+        count = 0
+        defaults.set(true, forKey: "showsMac")
+        work = Task {
+            let made = await Task.detached(priority: .userInitiated) { () -> (MacShelf, Catalogue, TitleIndex, Date)? in
+                guard let data = new ?? (try? Data(contentsOf: MacShelf.file)), let shelf = try? MacShelf(data) else { return nil }
+                if new != nil { try? data.write(to: MacShelf.file, options: .atomic) }
+                let date = (try? FileManager.default.attributesOfItem(atPath: MacShelf.file.path)[.modificationDate]) as? Date
+                return (shelf, Catalogue(sorted: shelf.tracks), TitleIndex(tracks: shelf.tracks, cache: shelf.tags), date ?? Date())
+            }.value
+            guard operation == ticket else { return }
+            scanning = false
+            work = nil
+            guard let (shelf, library, index, day) = made else {
+                problem = "The Mac’s list couldn’t be read. Try again."
+                if !showsMac { usePhone() }
+                return
+            }
+            if !showsMac { readLists(Self.macKey) }
+            let folder = MusicFolder(onMac: shelf.base, key: Self.macKey)
+            root = MusicRoot(key: Self.macKey, parts: [Part(folder: folder, mark: "", tracks: shelf.tracks, date: Date(timeIntervalSince1970: 0))],
+                             mac: true, lengths: shelf.lengths, names: shelf.names)
+            macStamp = shelf.stamp
+            macTitles = index
+            titles = useTitles ? index : nil
+            tagsSaved = false
+            indexed = day
+            catalogue = library
+            date = Date()
+            arrange()
+        }
+    }
+    /// Goes back to the music on this iPhone, or to the welcome screen when there isn't any.
+    func usePhone() {
+        defaults.set(false, forKey: "showsMac")
+        guard book.key.isEmpty else { gather(scan: []); return }
+        stopScan()
+        cancelAlbums()
+        arranging = UUID()
+        root = nil
+        titles = nil
+        catalogue = Catalogue()
+        shelf = Shelf()
+        date = nil
+        forgetMac()
+    }
+    /// Deletes the saved list. The playlists made from it stay, in case the same Mac comes back.
+    func forgetMacList() {
+        try? FileManager.default.removeItem(at: MacShelf.file)
+        macStamp = nil
+        Task { await MacSongs.shared.clear(all: true) }
+        if showsMac { usePhone() }
+    }
+    private func forgetMac() { macTitles = nil }
+    func morePictures() { if showsMac { pictures += 1 } }
 
     /// Opens a followed folder. nil when it isn't there, such as a drive that's been unplugged.
     private func open(_ source: Source) -> MusicFolder? {
@@ -637,7 +790,7 @@ final class Library: ObservableObject {
 
     /// Looks again for folders that couldn't be reached, such as a drive that's just been plugged in.
     func reconnect() {
-        guard root != nil, !scanning, awayCount > 0 else { return }
+        guard root != nil, !showsMac, !scanning, awayCount > 0 else { return }
         if book.followed.contains(where: { parts[$0.key] == nil && open($0) != nil }) { gather(scan: []) }
     }
 
@@ -664,9 +817,13 @@ final class Library: ObservableObject {
         useTitles = true
         if let name = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: name) }
         Store.tidy(keeping: [])
+        try? FileManager.default.removeItem(at: MacShelf.file)
+        macStamp = nil
+        forgetMac()
         Task {
             await Artwork.shared.clear()
             await Lengths.shared.clear()
+            await MacSongs.shared.clear(all: true)
         }
     }
 
@@ -744,6 +901,11 @@ final class Library: ObservableObject {
             do {
                 let results = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
                 guard operation == ticket else { return }
+                if showsMac {
+                    defaults.set(false, forKey: "showsMac")
+                    readLists(book.key)
+                    forgetMac()
+                }
                 if let adding { follow(adding.source) }
                 for key in parts.keys where !there.contains(key) { parts[key] = nil }
                 for found in results {
@@ -771,7 +933,7 @@ final class Library: ObservableObject {
         })
         let first = book.key.isEmpty
         let bring = book.follow(source, avoiding: top)
-        if first { readLists() }
+        if first { readLists(book.key) }
         if bring, let mark = book.followed.first(where: { $0.key == source.key })?.mark {
             favourites.formUnion((defaults.stringArray(forKey: "stars-" + source.key) ?? []).map { Source.path(mark, $0) })
             for var list in decode([Mix].self, "lists-" + source.key) ?? [] {
@@ -810,14 +972,14 @@ final class Library: ObservableObject {
     }
 
     func star(_ t: Track) {
-        guard let root else { return }
+        guard let root, !leaving else { return }
         let before = favourites.sorted()
         if !favourites.insert(t.path).inserted { favourites.remove(t.path) }
         defaults.set(Array(favourites), forKey: "stars-"+root.key)
         listChanged?(Mix.favourites, before, favourites.sorted())
     }
     private func persist() {
-        guard let root else { return }
+        guard let root, !leaving else { return }
         defaults.set(try? JSONEncoder().encode(lists), forKey: "lists-"+root.key)
     }
     /// Makes a playlist, with songs already in it when it's made from a song.

@@ -81,6 +81,20 @@ struct Skinned: ViewModifier {
 
 extension View {
     func skinned() -> some View { modifier(Skinned()) }
+    func barBackground() -> some View { modifier(BarBackground()) }
+}
+
+/// Behind the small player at the bottom.
+private struct BarBackground: ViewModifier {
+    @EnvironmentObject private var look: Look
+    func body(content: Content) -> some View {
+        content.background {
+            ZStack {
+                Color.black
+                look.accent.opacity(look.skin == .mizzle || look.skin == .black ? 0.1 : 0.17)
+            }.ignoresSafeArea()
+        }
+    }
 }
 
 struct SkinPicker: View {

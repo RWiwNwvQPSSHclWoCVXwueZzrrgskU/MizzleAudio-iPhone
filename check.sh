@@ -11,6 +11,8 @@ plutil -lint App/Info.plist
 plutil -lint MizzleAudio.xcodeproj/project.pbxproj
 xcrun --sdk macosx swiftc -swift-version 5 App/Core.swift Checks/main.swift -o "$work/catalogue"
 "$work/catalogue"
+xcrun --sdk macosx swiftc -swift-version 5 App/RemoteCore.swift Checks/Remote/main.swift -o "$work/remote"
+"$work/remote"
 xcodebuild -project MizzleAudio.xcodeproj -scheme MizzleAudio -configuration Debug \
     -destination 'generic/platform=iOS' -derivedDataPath "$work/Build" \
     CODE_SIGNING_ALLOWED=NO build

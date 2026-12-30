@@ -2,12 +2,12 @@
 
 A music player for your own files. It plays them right where they are on your iPhone, with no account, no ads and no tracking.
 
-Version 0.6.7, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
+Version 0.11.0, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
 
 ## What it does
 
 - Plays MP3, M4A, FLAC, WAV, AIFF, AAC, ALAC, CAF and M4B from any folders in the Files app, several at once, USB drives included. Your files are never moved or changed.
-- Browses by album, artist, newest or track, as a list or two or three albums across, with an A to Z strip. Search shows the albums or the songs it finds.
+- Browses by album, artist, newest or track, as a list or two or three albums across, with an A to Z strip. Search shows the albums or the songs it finds, and matching genres. Playlists has a page of every genre.
 - Tap the artist or album in the player to go straight to it in your library.
 - Drag the songs in Up Next into any order, without changing your saved playlists.
 - Albums and playlists show their total playing time. Settings lists any files whose tags are missing or couldn't be read.
@@ -21,6 +21,11 @@ Version 0.6.7, for iOS 17 or later. Free and open source. There is a [Mac versio
 - Six skins. Cover takes its colours from the album that is playing.
 - Playlists you can add to from the player or with a swipe, search and put in order, even while they're playing, favourites, play next, shuffle and repeat. Recently played and Most played fill themselves in, Surprise me picks an album, and Forgotten music picks one you've never played.
 - Crossfade between songs, except on albums playing in order.
+- **With [Mizzle Audio for Mac](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) 1.11.0 or later**, on the same Wi-Fi:
+  - **Remote:** see what the Mac is playing, with its cover, and control it: play, pause, skip, position, shuffle, repeat and volume.
+  - **The Mac's whole library on your iPhone**, even with no music on it. A button beside the search box changes between the two libraries, and each has its own playlists and history.
+  - **Listen on either one:** play it on the Mac, or have the songs sent to the iPhone as they're needed. It works with the screen locked.
+  - **Keep on this iPhone:** copy the Mac's albums or playlists to the iPhone, to play anywhere with no Mac or Wi-Fi.
 - A sleep timer that fades out, or stops after the current song.
 - Picks up where you left off, and remembers your place in every recording over 20 minutes. Continue listening shows the unfinished ones, with how much is left.
 - Works with the lock screen, headphone buttons, AirPlay and Bluetooth.
@@ -56,11 +61,13 @@ Music you put in Mizzle's own folder is deleted if you delete the app, so keep a
 - Newest goes by each file's date, which may not be the day you added it.
 - Copy-protected files and surround sound aren't supported.
 - There is no CarPlay screen. Playing over the car's Bluetooth works.
-- It is an early version, tested by its maker on one iPhone. Keep a backup of your music, as you should anyway.
+- It is an early version, tested by its maker on two iPhones. Keep a backup of your music, as you should anyway.
 
 ## Privacy
 
 Mizzle doesn't connect to the internet or collect anything. The list of songs, playlists and settings stay on your iPhone.
+
+Mizzle only talks to your Mac once you've paired them. It goes over your own Wi-Fi, never the internet. You pair once, by checking that both screens show the same number, and everything after that is encrypted. Songs from the Mac are stored only on your iPhone, and you can remove them in Settings. iOS asks for Local Network permission the first time.
 
 ## Checking the code
 

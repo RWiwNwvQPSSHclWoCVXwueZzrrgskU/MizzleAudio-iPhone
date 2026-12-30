@@ -11,6 +11,8 @@ final class Stage: ObservableObject {
     /// The song whose information is showing.
     @Published var inspecting: Track?
     @Published var tab = 0
+    /// Set to bring the player up from somewhere else. Home does it.
+    @Published var wantsPlayer = false
     /// The pages open in the Library, one on top of the other.
     @Published var path: [Stop] = []
     /// Opens a page in the Library from somewhere else. Back returns to whatever was there before.
@@ -56,6 +58,8 @@ struct MizzleApp: App {
     @StateObject private var player = Player()
     @StateObject private var look = Look()
     @StateObject private var stage = Stage()
+    @StateObject private var link = MacLink()
+    @StateObject private var keeper = Keeper()
     @UIApplicationDelegateAdaptor(Turning.self) private var turning
     var body: some Scene {
         WindowGroup {
@@ -64,6 +68,8 @@ struct MizzleApp: App {
                 .environmentObject(player)
                 .environmentObject(look)
                 .environmentObject(stage)
+                .environmentObject(link)
+                .environmentObject(keeper)
                 .preferredColorScheme(.dark)
         }
     }
@@ -74,13 +80,14 @@ struct Home: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var stage: Stage
+    @EnvironmentObject private var link: MacLink
     @Environment(\.scenePhase) private var phase
     @Environment(\.verticalSizeClass) private var tallness
     @Environment(\.horizontalSizeClass) private var wideness
     @State private var picker = false
     @State private var full = false
     @State private var message: String?
-    private var spread: Spread { stage.spread.shown(hasSong: player.track != nil) }
+    private var spread: Spread { stage.spread.shown(hasSong: player.track != nil || link.onMac) }
     private var beside: Bool { stage.wide && spread == .split }
     var body: some View {
         Group {
@@ -91,12 +98,7 @@ struct Home: View {
                 HStack(spacing: 0) {
                 TabView(selection: $stage.tab) {
                     withPlayer(NavigationStack(path:$stage.path) {
-                        Browser(picker:$picker).navigationDestination(for:Stop.self) { stop in
-                            switch stop {
-                            case .album(let album): AlbumView(album:album)
-                            case .artist(let artist): ArtistView(artist:artist)
-                            }
-                        }
+                        Browser(picker:$picker).opensStops()
                     })
                         .tabItem { Label("Library", systemImage:"square.grid.2x2.fill") }.tag(0)
                     stack { Collections() }
@@ -147,8 +149,13 @@ struct Home: View {
             }
             library.start()
         }
-        .onReceive(player.$cover) { look.take($0) }
         .onChange(of: phase) { _, next in if next != .active { player.savePlace() } else { library.reconnect() } }
+        .modifier(WithMac(showing: !full))
+        .onChange(of: stage.wantsPlayer) { _, wanted in
+            guard wanted else { return }
+            stage.wantsPlayer = false
+            if stage.wide { stage.show(.split) } else { full = true }
+        }
         .onChange(of: library.date) { _, date in
             player.adopt(library.root)
             player.restore(library.catalogue.byPath, root: library.root, stamp: date)
@@ -162,7 +169,7 @@ struct Home: View {
         }
         .sheet(item:$stage.inspecting) { TrackInfo(track:$0) }
         .sheet(item:$stage.adding) { PlaylistPicker(adding:$0) }
-        .sheet(isPresented:$full) { PlayingView().presentationDragIndicator(.visible) }
+        .sheet(isPresented:$full) { PlayingView().modifier(MacNotice(showing:true)).presentationDragIndicator(.visible) }
         .onReceive(library.$problem) { if let value = $0 { message = value } }
         .onReceive(player.$error) { if let value = $0 { message = value } }
         .alert("Mizzle Audio", isPresented: Binding(get:{ message != nil && !full },set:{ if !$0 { message = nil } })) {
@@ -170,16 +177,66 @@ struct Home: View {
         } message: { Text(message ?? "") }
     }
     private func stack<BodyContent:View>(@ViewBuilder content: () -> BodyContent) -> some View {
-        withPlayer(NavigationStack { content() })
+        withPlayer(NavigationStack { content().opensStops() })
     }
     private func withPlayer<Pages:View>(_ pages: Pages) -> some View {
         // The page ends where the player bar begins, so the last row can always be reached.
         VStack(spacing:0) {
             pages
-            if player.track != nil && !beside {
+            if (player.track != nil || link.onMac) && !beside {
                 MiniPlayer { if stage.wide { stage.show(.split) } else { full = true } }
             }
         }
+    }
+}
+
+/// Keeps Home and the Mac in step.
+private struct WithMac: ViewModifier {
+    let showing: Bool
+    @EnvironmentObject private var link: MacLink
+    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var keeper: Keeper
+    @Environment(\.scenePhase) private var phase
+    /// Music from the Mac is playing here. iOS lets that carry on with the screen off, and the next song still has to come over.
+    private var needed: Bool { library.showsMac && (player.playing || player.loading) }
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                link.shelfCame = { [weak library] in library?.showMac($0) }
+                link.haveStamp = { [weak library] in library?.showsMac == true ? library?.macStamp : nil }
+                link.arrived = { [weak library] in library?.morePictures() }
+                link.wake(true)
+                player.elsewhere = { [weak link] how, songs, root, place, here in
+                    link?.take(how, songs, from: root, at: place, here: here) ?? false
+                }
+            }
+            .onChange(of: phase) { _, next in
+                // Control Centre and the like only cover Mizzle for a moment, so the Mac stays connected.
+                if next == .active { link.wake(true) } else if next == .background && !needed { link.wake(false) }
+            }
+            .onChange(of: needed) { _, now in if !now && phase == .background { link.wake(false) } }
+            .onChange(of: library.date) { _, _ in if let root = library.root { keeper.follow(root, library.catalogue.byPath) } }
+            .onChange(of: keeper.isBusy) { _, busy in link.copying = busy }
+            // One or the other: choosing the Mac pauses this iPhone, and playing something here comes back to it.
+            .onChange(of: link.onMac) { _, on in if on && (player.playing || player.loading) { player.pause() } }
+            .onChange(of: player.playing) { _, on in if on { link.onMac = false } }
+            .modifier(MacNotice(showing: showing))
+    }
+}
+
+/// What the Mac has to say. Only the screen on top shows it.
+struct MacNotice: ViewModifier {
+    let showing: Bool
+    @EnvironmentObject private var link: MacLink
+    func body(content: Content) -> some View {
+        let notice = link.notice
+        content.alert(notice?.title ?? "Mac", isPresented: Binding(get:{ link.notice != nil && showing },set:{ if !$0 { link.notice = nil } })) {
+            if let wanted = notice?.wanted {
+                Button("Play on this iPhone") { link.onMac = false; wanted() }
+                Button("Cancel",role:.cancel) {}
+            } else { Button("OK") {} }
+        } message: { Text(notice?.text ?? "") }
     }
 }
 
@@ -200,6 +257,8 @@ struct Welcome: View {
     @EnvironmentObject private var library: Library
     @Binding var picker: Bool
     @State private var guide = false
+    @State private var pairing = false
+    @EnvironmentObject private var link: MacLink
     var body: some View {
         ZStack {
             LinearGradient(colors:[Color(red:0.07,green:0.15,blue:0.25),.black],startPoint:.topLeading,endPoint:.bottomTrailing)
@@ -213,6 +272,10 @@ struct Welcome: View {
                 Text("Your music, right where it is.").font(.title3).foregroundStyle(.secondary)
                 Spacer()
                 if library.scanning { ScanStatus() }
+                else if link.wantsShelf {
+                    ShelfStatus()
+                    Button("Not now") { link.leaveShelf() }
+                }
                 else {
                     Text("Choose the folder that holds your music. It can be anywhere in Files, on this iPhone or on a USB drive.")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -224,11 +287,16 @@ struct Welcome: View {
                         Text("No music folder yet? Use Mizzle’s own").font(.subheadline.weight(.semibold))
                             .frame(maxWidth:.infinity).padding(.vertical,6)
                     }
+                    Button { if link.mac == nil { pairing = true } else { link.getShelf() } } label: {
+                        Text("Use the music on my Mac").font(.subheadline.weight(.semibold))
+                            .frame(maxWidth:.infinity).padding(.vertical,6)
+                    }
                     Label("Plays in place. Your files stay untouched.",systemImage:"lock.fill")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }.padding(28).padding(.bottom,22)
         }
+        .sheet(isPresented: $pairing) { NavigationStack { PairView(first: true) } }
         .sheet(isPresented: $guide) { FolderGuide() }
     }
 }
@@ -276,6 +344,8 @@ struct Options: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var stage: Stage
+    @EnvironmentObject private var keeper: Keeper
+    @EnvironmentObject private var link: MacLink
     @Binding var picker: Bool
     @AppStorage("albumsAcross") private var across = 2
     @State private var confirmRefresh = false
@@ -311,6 +381,37 @@ struct Options: View {
             } header: { Text("Playback") } footer: {
                 Text("Crossfade blends the end of one song into the start of the next. With No gap on, an album playing in order isn’t blended. Live albums and mixes run straight on where the files allow it. Songs with different sample rates still have a short gap.")
             }
+            MacSection()
+            if library.showsMac { MacShelfSection() } else { folderSections }
+            LibrarySection()
+            albumSection
+            explanations
+            Section("About this library") {
+                Text("Search matches folders and file names. In album title view it also matches album and artist tags.")
+                Text("Rescan after adding or moving music. Newest goes by each file’s date. Playlists and favourites go by where each song is, so moving or renaming files takes them out.")
+                Text("The music stays in place. Only the index, artwork cache and your settings are stored here.")
+            }.font(.subheadline).foregroundStyle(.secondary)
+            Section {
+                Button("Start again", role: .destructive) { confirmReset = true }
+                    .confirmationDialog("Start Mizzle Audio from the beginning?", isPresented: $confirmReset, titleVisibility: .visible) {
+                        Button("Erase and start again", role: .destructive) {
+                            player.startAgain()
+                            look.skin = .mizzle
+                            stage.startAgain()
+                            link.forget()
+                            keeper.removeAll()
+                            library.startAgain()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This erases your playlists, favourites, saved album tags and settings in Mizzle, and can’t be undone. Your music files are not touched.")
+                    }
+            } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
+            Section {
+                LabeledContent("Mizzle Audio for iPhone",value:"0.11.0")
+            }
+    }
+    @ViewBuilder private var folderSections: some View {
             Section {
                 ForEach(library.folders) { folder in
                     HStack(spacing: 12) {
@@ -374,15 +475,8 @@ struct Options: View {
                     }
                 }
             }
-            Section("Library") {
-                LabeledContent("Tracks",value:library.catalogue.tracks.count.formatted())
-                if let titles = library.titles {
-                    LabeledContent("Albums",value:titles.albums.count.formatted())
-                }
-                LabeledContent("Album folders",value:library.catalogue.albums.count.formatted())
-                LabeledContent("Music size",value:ByteCountFormatter.string(fromByteCount:library.catalogue.size,countStyle:.file))
-                if let date = library.indexed { LabeledContent("Last scanned",value:date.formatted(date:.abbreviated,time:.shortened)) }
-            }
+    }
+    @ViewBuilder private var albumSection: some View {
             Section("Albums") {
                 Picker("Albums across", selection: $across) {
                     Text("1, as a list").tag(1)
@@ -398,7 +492,7 @@ struct Options: View {
                     Text("You can play music while this runs, though it reads more slowly then. Keep Mizzle open to finish reading the tags.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if library.refreshing { Button("Stop refreshing") { library.stopRefresh() } }
-                } else if library.useTitles && library.titles != nil {
+                } else if library.useTitles && library.titles != nil && !library.showsMac {
                     if library.tagsSaved { LabeledContent("Album tags", value: "Saved on this iPhone") }
                     Button("Refresh album tags") { confirmRefresh = true }
                         .disabled(library.scanning)
@@ -411,7 +505,7 @@ struct Options: View {
                         }
                 }
                 if let index = library.titles {
-                    if index.missingTitle > 0 {
+                    if index.missingTitle > 0 && !library.showsMac {
                         NavigationLink { ProblemFiles(kind: .untitled) } label: {
                             LabeledContent("Tracks in Unknown album", value: index.missingTitle.formatted())
                         }
@@ -425,6 +519,8 @@ struct Options: View {
                 Text("Album title combines matching titles across folders and artists, like Mizzle on Mac. Tracks with no album tag share Unknown album. Songs play in track number order. Choose Folder to keep separate editions apart, in file name order.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+    }
+    @ViewBuilder private var explanations: some View {
             Section("What the buttons do") {
                 explain("archivebox", "Forgotten music, in the Library", "Picks an album you’ve never played in Mizzle. Once you’ve played them all, it picks one you haven’t heard for a long time.")
                 explain("dice", "Surprise me, in the Library", "Picks one album at random and plays it in order.")
@@ -433,6 +529,7 @@ struct Options: View {
                 explain("repeat", "Repeat, in the player", "Tap once to repeat everything that’s lined up, and again to repeat just this song, which shows a small 1. A third tap turns it off. It’s red when it’s on.")
             }
             Section("Finding what’s playing") {
+                explain("guitars", "Genres, in Playlists", "Every genre in your songs’ tags, with its albums. Searching in the Library finds genres too.")
                 explain("rectangle.stack", "Album name, in the player", "Tap it to open the album that song is on.")
                 explain("music.mic", "Artist name, in the player", "Tap it to see everything you have by them. The song keeps playing.")
             }
@@ -440,32 +537,30 @@ struct Options: View {
                 explain("info.circle", "Track information", "Tap the format in the player, or ••• beside a song, to see where the file is and how good it is.")
                 explain("arrow.up.arrow.down", "Moving songs", "In a playlist or Up Next, hold a song and drag it, or tap this button for handles. Playlists keep their new order. Moving songs in Up Next leaves the playlist as it was.")
             }
+            Section("Playing on your Mac") {
+                explain("desktopcomputer", "This iPhone or your Mac, in the player", "Once they’re paired, this switch turns the player into a remote for Mizzle on your Mac. While the Mac is chosen, any album, song or playlist you tap plays there. Choose this iPhone to hear it here instead. The Mac’s music comes over your Wi-Fi, one song ahead.")
+                explain("iphone", "Beside the search box, in the Library", "Changes between this iPhone’s music and your Mac’s. The Mac’s whole library can be looked through here, even with no music on this iPhone. Your own library, playlists and history are kept, and come back when you change to it.")
+                explain("arrow.down.circle", "Keep on this iPhone, on the Mac’s albums", "Copies an album or playlist here, so it plays without your Mac or Wi-Fi. They’re all listed in Playlists.")
+            }
             Section("Adding to a playlist") {
                 explain("text.badge.plus", "From the player", "Tap this button to put the song that’s playing in a playlist, or start a new one.")
                 explain("hand.draw", "From a list of songs", "Swipe a song to the right. The ••• menu also offers the playlist you used last.")
                 explain("square.stack", "A whole album", "Open the album and tap Add to playlist, or hold down its cover.")
             }
-            Section("About this library") {
-                Text("Search matches folders and file names. In album title view it also matches album and artist tags.")
-                Text("Rescan after adding or moving music. Newest goes by each file’s date. Playlists and favourites go by where each song is, so moving or renaming files takes them out.")
-                Text("The music stays in place. Only the index, artwork cache and your settings are stored here.")
-            }.font(.subheadline).foregroundStyle(.secondary)
-            Section {
-                Button("Start again", role: .destructive) { confirmReset = true }
-                    .confirmationDialog("Start Mizzle Audio from the beginning?", isPresented: $confirmReset, titleVisibility: .visible) {
-                        Button("Erase and start again", role: .destructive) {
-                            player.startAgain()
-                            look.skin = .mizzle
-                            stage.startAgain()
-                            library.startAgain()
-                        }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("This erases your playlists, favourites, saved album tags and settings in Mizzle, and can’t be undone. Your music files are not touched.")
-                    }
-            } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
-            Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.6.7")
+    }
+}
+
+private struct LibrarySection: View {
+    @EnvironmentObject private var library: Library
+    var body: some View {
+            Section("Library") {
+                LabeledContent("Tracks",value:library.catalogue.tracks.count.formatted())
+                if let titles = library.titles {
+                    LabeledContent("Albums",value:titles.albums.count.formatted())
+                }
+                LabeledContent("Album folders",value:library.catalogue.albums.count.formatted())
+                LabeledContent("Music size",value:ByteCountFormatter.string(fromByteCount:library.catalogue.size,countStyle:.file))
+                if let date = library.indexed { LabeledContent(library.showsMac ? "List from the Mac" : "Last scanned",value:date.formatted(date:.abbreviated,time:.shortened)) }
             }
     }
 }

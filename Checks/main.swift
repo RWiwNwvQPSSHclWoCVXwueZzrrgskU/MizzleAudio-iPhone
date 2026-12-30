@@ -82,7 +82,7 @@ func decoded0() -> [Track] {
 // Saved tags
 var store = SavedTags()
 check(store.pending(sample, retry: false, refresh: false) == sample && !store.ready(for: sample), "Read everything the first time")
-for song in sample.dropLast() { store.record(song.revision, AlbumTag(title: "T", artist: "A", number: 4)) }
+for song in sample.dropLast() { store.record(song.revision, AlbumTag(title: "T", artist: "A", number: 4, genre: "")) }
 store.record(sample[5].revision, nil)
 store = try PropertyListDecoder().decode(SavedTags.self, from: PropertyListEncoder().encode(store)).kept(for: sample)
 check(store.pending(sample, retry: false, refresh: false).isEmpty && store.ready(for: sample), "Read nothing on the next launch")
@@ -163,6 +163,22 @@ carried.record(plain.revision, AlbumTag(title: "One", artist: "Haim"))
 check(carried.marked([plain], "USB")[plain.marked("USB").revision]?.artist == "Haim" && carried.marked([plain], "").count == 1 && plain.marked("") == plain, "Saved tags follow the songs, with nothing read again")
 let both2 = Catalogue(sorted: [plain, plain.marked("USB")])
 check(both2.byPath.count == 2 && both2.albums.count == 2, "The same album in two folders is kept apart")
+
+// Genres
+check(GenreName.value("(17)") == "Rock" && GenreName.value("18") == "Techno" && GenreName.value(" Trip-Hop ") == "Trip-Hop" && GenreName.value("80") == "80" && GenreName.value(Data([0, 18])) == "Rock" && GenreName.value(Data([0, 0])) == nil, "Genres kept as numbers get their names")
+check(GenreName.isGenre("id3/TCON") && GenreName.isGenre("itsk/%A9gen") && GenreName.isGenre("itsk/gnre") && GenreName.isGenre("vorb/GENRE") && !GenreName.isGenre("id3/TIT2"), "Finds the genre in MP3, M4A and FLAC")
+let kinds = ["A/1.mp3", "A/2.mp3", "A/3.mp3", "B/1.mp3", "B/2.mp3", "B/3.mp3", "C/1.mp3"].map { track($0) }
+let kindTags = Dictionary(uniqueKeysWithValues: zip(kinds, [("One", "Techno"), ("One", "techno"), ("One", "Techno"), ("Mix", "Techno"), ("Mix", "Jazz"), ("Mix", "Jazz"), ("Bare", "")]).map { ($0.revision, AlbumTag(title: $1.0, artist: "X", genre: $1.1)) })
+let kindIndex = TitleIndex(tracks: kinds, cache: kindTags), kindShelf = Shelf(albums: kindIndex.albums, tags: kindIndex.byPath)
+check(kindShelf.genres.map(\.name) == ["Jazz", "Techno"] && kindShelf.noGenre == 1 && kindShelf.unasked == 0, "Genres A to Z, whatever the capitals")
+check(kindShelf.genres[1].songs.count == 4 && kindShelf.genres[1].albums.map(\.songs.count).sorted() == [1, 3] && kindShelf.genres[0].albums[0].songs.count == 3, "Whole albums, or just the songs that fit")
+check(kindShelf.genres(for: "TECH").map(\.name) == ["Techno"] && kindShelf.genres(for: "").isEmpty && kindShelf.genres(for: "polka").isEmpty, "Searching finds a genre")
+var older = SavedTags()
+for song in kinds { older.record(song.revision, AlbumTag(title: "T", artist: "A")) }
+check(older.pending(kinds, retry: false, refresh: false).isEmpty && older.pending(kinds, retry: false, refresh: false, genres: true) == kinds, "Songs read before genres are only read again when asked")
+older.record(kinds[0].revision, AlbumTag(title: "T", artist: "A", genre: "")); older.record(kinds[1].revision, nil)
+check(older.pending(kinds, retry: false, refresh: false, genres: true).count == 5 && older.tags[kinds[1].revision]?.title == "T", "Each is only looked at once, and nothing is lost")
+check(Shelf(albums: kindIndex.albums, tags: kindIndex.byPath.mapValues { AlbumTag(title: $0.title, artist: $0.artist) }).unasked == 7, "Knows how many haven't been looked at")
 
 // Midnight
 let late = Sound.midnight

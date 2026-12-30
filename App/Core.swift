@@ -46,6 +46,39 @@ struct AlbumTag: Codable, Sendable {
     let artist: String
     var number: Int? = nil
     var disc: Int? = nil
+    /// "" when the song has none. nil when nobody has looked, as in tags saved before 0.11.
+    var genre: String? = nil
+}
+
+/// Finds the genre among a file's raw tags. Same rules as Mizzle Audio for Mac.
+enum GenreName {
+    /// TCON or TCO in MP3, \u{A9}gen or gnre in M4A, GENRE in FLAC.
+    static func isGenre(_ identifier: String) -> Bool {
+        let name = identifier.lowercased()
+        return ["tcon", "tco", "gnre", "genre", "\u{A9}gen", "%a9gen"].contains { name.hasSuffix($0) }
+    }
+    /// "(17)" or "17" as "Rock". Anything else is left as it is.
+    static func value(_ text: String) -> String {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let n = Int(clean.trimmingCharacters(in: CharacterSet(charactersIn: "() "))), names.indices.contains(n) { return names[n] }
+        return clean
+    }
+    /// Older M4A files keep a number instead, counted from 1.
+    static func value(_ data: Data) -> String? {
+        let b = [UInt8](data)
+        guard b.count == 2 else { return nil }
+        let n = Int(b[0]) * 256 + Int(b[1]) - 1
+        return names.indices.contains(n) ? names[n] : nil
+    }
+    static let names = ["Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz", "Metal",
+        "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska",
+        "Death Metal", "Pranks", "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance",
+        "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise", "Alternative Rock", "Bass",
+        "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic", "Darkwave",
+        "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream", "Southern Rock", "Comedy", "Cult", "Gangsta",
+        "Top 40", "Christian Rap", "Pop/Funk", "Jungle", "Native American", "Cabaret", "New Wave", "Psychedelic", "Rave",
+        "Showtunes", "Trailer", "Lo-Fi", "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll",
+        "Hard Rock"]
 }
 
 /// Finds track and disc numbers among a file's raw tags. Same rules as Mizzle Audio for Mac.
@@ -139,16 +172,20 @@ struct SavedTags: Codable, Sendable {
         }
         return next
     }
-    func pending(_ tracks: [Track], retry: Bool, refresh: Bool) -> [Track] {
+    /// `genres` also reads songs whose tags were saved without looking for one.
+    func pending(_ tracks: [Track], retry: Bool, refresh: Bool, genres: Bool = false) -> [Track] {
         if refresh { return tracks }
         // Hundreds of failures at once point to lost folder access, not to bad songs.
         let again = retry || failed.count > 500
-        return tracks.filter { tags[$0.revision] == nil && (again || !failed.contains($0.revision)) }
+        return tracks.filter { track in
+            let tag = tags[track.revision]
+            return (tag == nil || (genres && tag?.genre == nil)) && (again || !failed.contains(track.revision))
+        }
     }
     /// A failed refresh keeps the tag that was there before.
     mutating func record(_ revision: String, _ tag: AlbumTag?) {
         if let tag { tags[revision] = tag; failed.remove(revision) }
-        else if tags[revision] == nil { failed.insert(revision) }
+        else if tags[revision]?.genre == nil { failed.insert(revision) }
     }
     /// The same tags, for the songs as they are named in the whole library.
     func marked(_ tracks: [Track], _ mark: String) -> [String: AlbumTag] {
@@ -159,7 +196,7 @@ struct SavedTags: Codable, Sendable {
     }
     /// Enough is known to open straight into albums while the last few are read.
     func ready(for tracks: [Track]) -> Bool {
-        !tags.isEmpty && (tags.count + failed.count) * 10 >= tracks.count * 9
+        !tags.isEmpty && (tags.count + failed.filter { tags[$0] == nil }.count) * 10 >= tracks.count * 9
     }
 }
 
@@ -296,19 +333,32 @@ struct Artist: Identifiable, Sendable {
 /// Everything the Library tab shows, worked out once away from the screen.
 /// A page opened from the Library.
 enum Stop: Hashable, Sendable {
-    case album(Album), artist(Artist)
+    case album(Album), artist(Artist), genre(Genre)
     var id: String {
         switch self {
         case .album(let album): return "album|" + album.id
         case .artist(let artist): return "artist|" + artist.id
+        case .genre(let genre): return "genre|" + genre.id
         }
     }
     static func == (a: Stop, b: Stop) -> Bool { a.id == b.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
+struct Genre: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let albums: [Album]
+    /// Just the songs with this genre. Some of its albums may have others too.
+    let songs: [Track]
+}
+
 struct Shelf: Sendable {
     var titled = false
+    var genres: [Genre] = []
+    /// Songs with no genre, and songs nobody has looked at yet.
+    var noGenre = 0
+    var unasked = 0
     var albums: [Album] = []
     var letters: [Letter] = []
     var artists: [Artist] = []
@@ -339,6 +389,7 @@ struct Shelf: Sendable {
                     artist: "\(songs.count) \(songs.count == 1 ? "track" : "tracks")", preferEmbedded: album.preferEmbedded))
             }
         }
+        if let tags { sortGenres(albums, tags) }
         newest = dated.sorted { $0.1 == $1.1 ? $0.0.id < $1.0.id : $0.1 > $1.1 }.map { $0.0 }
         artists = owned.map { key, albums -> Artist in
             // The spelling used most often wins.
@@ -349,6 +400,42 @@ struct Shelf: Sendable {
             return order == .orderedSame ? a.id < b.id : order == .orderedAscending
         }
         artistLetters = Letter.stops(artists.map { ($0.name, $0.id) })
+    }
+
+    private mutating func sortGenres(_ albums: [Album], _ tags: [String: AlbumTag]) {
+        var spelt: [String: [String: Int]] = [:]
+        var held: [String: (albums: [Album], songs: [Track])] = [:]
+        for album in albums {
+            var split: [String: [Track]] = [:]
+            for song in album.songs {
+                guard let name = tags[song.path]?.genre else { unasked += 1; continue }
+                if name.isEmpty { noGenre += 1; continue }
+                let key = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                split[key, default: []].append(song)
+                spelt[key, default: [:]][name, default: 0] += 1
+            }
+            for (key, songs) in split {
+                // A whole album when most of it fits. Only the songs that do when they're a few among many.
+                let shown = songs.count * 2 >= album.songs.count ? album
+                    : Album(id: "genre|" + key + "|" + album.id, songs: songs, title: album.title, artist: album.artist, preferEmbedded: album.preferEmbedded)
+                held[key, default: ([], [])].albums.append(shown)
+                held[key, default: ([], [])].songs += songs
+            }
+        }
+        genres = held.map { key, found -> Genre in
+            let name = (spelt[key] ?? [:]).max { a, b in a.value == b.value ? a.key > b.key : a.value < b.value }?.key ?? key
+            return Genre(id: key, name: name, albums: found.albums, songs: found.songs)
+        }.sorted { a, b in
+            let order = a.name.localizedStandardCompare(b.name)
+            return order == .orderedSame ? a.id < b.id : order == .orderedAscending
+        }
+    }
+    /// Genres for a search, the biggest first.
+    func genres(for input: String) -> [Genre] {
+        let terms = input.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if terms.isEmpty { return [] }
+        return genres.filter { genre in terms.allSatisfy { genre.name.localizedStandardContains($0) } }
+            .sorted { $0.albums.count == $1.albums.count ? $0.id < $1.id : $0.albums.count > $1.albums.count }
     }
 
     /// The album a song is on, as the Library shows it.

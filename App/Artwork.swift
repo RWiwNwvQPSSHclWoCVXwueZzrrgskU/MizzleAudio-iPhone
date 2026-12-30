@@ -96,11 +96,15 @@ actor Artwork {
     private func embedded(_ tracks: [Track], root: MusicRoot, edge: Int) async -> UIImage? {
         for song in tracks.prefix(3) {
             if Task.isCancelled { return nil }
-            let asset = AVURLAsset(url: root.file(song))
-            guard let meta = try? await asset.load(.commonMetadata) else { continue }
-            for item in meta where item.commonKey == .commonKeyArtwork {
-                if let data = try? await item.load(.dataValue), let image = thumbnail(data, edge: edge) { return image }
-            }
+            if let image = await inside(root.file(song), edge: edge) { return image }
+        }
+        return nil
+    }
+    /// The cover kept inside a song's own file.
+    private func inside(_ file: URL, edge: Int) async -> UIImage? {
+        guard let meta = try? await AVURLAsset(url: file).load(.commonMetadata) else { return nil }
+        for item in meta where item.commonKey == .commonKeyArtwork {
+            if let data = try? await item.load(.dataValue), let image = thumbnail(data, edge: edge) { return image }
         }
         return nil
     }
@@ -121,7 +125,15 @@ actor Artwork {
         if let data = try? Data(contentsOf: file), let cached = thumbnail(data, edge: edge) {
             image = cached
         } else {
-            image = await find(tracks, root: root, edge: edge, preferEmbedded: preferEmbedded)
+            if root.mac, large, let place = root.readable(first), let own = await inside(place, edge: edge) {
+                // The song is already on this iPhone, and its cover came with it.
+                image = own
+            } else if root.mac {
+                // Not having reached the Mac isn't the same as there being no cover, so that isn't remembered.
+                if let answer = try? await MacLink.cover(root.file(first).path, large: large) { image = thumbnail(answer, edge: edge) }
+                else if let place = root.readable(first), let own = await inside(place, edge: edge) { image = own }
+                else { return nil }
+            } else { image = await find(tracks, root: root, edge: edge, preferEmbedded: preferEmbedded) }
             if let jpeg = image?.jpegData(compressionQuality: 0.82) {
                 try? jpeg.write(to: file, options: .atomic)
                 writes += 1
@@ -134,6 +146,7 @@ actor Artwork {
         return image
     }
     func tags(_ track: Track, root: MusicRoot) async -> Tags {
+        if root.mac { return root.names[track.path] ?? Tags() }
         let asset = AVURLAsset(url: root.file(track))
         var tags = Tags()
         guard let items = try? await asset.load(.commonMetadata) else { return tags }

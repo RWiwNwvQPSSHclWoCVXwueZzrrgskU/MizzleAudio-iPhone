@@ -25,11 +25,36 @@ private func coordinatedFile(_ track: Track, _ root: MusicRoot) throws -> AVAudi
     }
     if let error { throw error }
     guard let opened else { throw AudioIssue.unavailable }
-    let file = try opened.get()
+    return try checked(try opened.get())
+}
+private func checked(_ file: AVAudioFile) throws -> AVAudioFile {
     let format = file.processingFormat
     guard file.length > 0, (1...2).contains(format.channelCount), format.sampleRate.isFinite,
           format.sampleRate >= 8000, format.sampleRate <= 384000 else { throw AudioIssue.format }
     return file
+}
+
+/// Asks iOS for a little more time.
+@MainActor
+final class Awhile {
+    private var id = UIBackgroundTaskIdentifier.invalid
+    init(_ name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in MainActor.assumeIsolated { self?.end() } }
+    }
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+
+/// Opens a song. One from the Mac is brought over first.
+private func openSong(_ track: Track, _ root: MusicRoot) async throws -> AVAudioFile {
+    if root.mac {
+        let url = try await MacSongs.shared.get(root.onMac(track))
+        return try await Task.detached(priority: .userInitiated) { try checked(AVAudioFile(forReading: url)) }.value
+    }
+    return try await Task.detached(priority: .userInitiated) { try coordinatedFile(track, root) }.value
 }
 
 /// How long songs are, for adding up playlists. Each is looked up once, then remembered.
@@ -40,6 +65,10 @@ actor Lengths {
 
     /// The total, and how many songs couldn't be measured.
     func total(_ songs: [Track], _ root: MusicRoot) async -> (seconds: Double, missing: Int) {
+        if root.mac {
+            let there = songs.compactMap { root.lengths[$0.path] }
+            return (there.reduce(0, +), songs.count - there.count)
+        }
         var found = known ?? (try? Data(contentsOf: Self.file)).flatMap { try? PropertyListDecoder().decode([String: Double].self, from: $0) } ?? [:]
         let new = songs.filter { found[$0.revision] == nil }
         if !new.isEmpty {
@@ -82,11 +111,12 @@ struct TrackFacts: Sendable {
 
     static func read(_ track: Track, _ root: MusicRoot) async throws -> TrackFacts {
         try await Task.detached(priority: .userInitiated) {
-            let file = try coordinatedFile(track, root)
+            guard let place = root.readable(track) else { throw AudioIssue.unavailable }
+            let file = root.mac ? try checked(AVAudioFile(forReading: place)) : try coordinatedFile(track, root)
             let about = file.fileFormat.streamDescription.pointee
             let seconds = Double(file.length) / file.processingFormat.sampleRate
             let isFloat = about.mFormatFlags & kAudioFormatFlagIsFloat != 0
-            let sound = try? await AVURLAsset(url: root.file(track)).loadTracks(withMediaType: .audio).first?.load(.estimatedDataRate)
+            let sound = try? await AVURLAsset(url: place).loadTracks(withMediaType: .audio).first?.load(.estimatedDataRate)
             let given = Double(sound ?? 0)
             // Working it out from the size counts the cover as well, so it's only used when the file doesn't say.
             let bits = given > 0 ? given : FileFacts.average(bytes: track.bytes, seconds: seconds)
@@ -404,8 +434,20 @@ final class Player: NSObject, ObservableObject {
         center.addObserver(self, selector: #selector(resetAudio(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
     }
 
+    /// Set while there is a Mac that music may go to instead. Says whether it took the songs.
+    var elsewhere: ((RemoteChoice.How, [Track], MusicRoot, Double?, @escaping @MainActor () -> Void) -> Bool)?
+
     func play(_ songs: [Track], start: Track? = nil, root: MusicRoot?, stamp: Date?, shuffle: Bool = false, list: UUID? = nil) {
         guard let root, !songs.isEmpty else { return }
+        if let elsewhere {
+            // The Mac gets them from the chosen song on, in the order they'd play here.
+            let order = Lineup(songs, start: start, shuffle: shuffle)
+            let rest = Array(order.queue.dropFirst(order.index))
+            let place = rest.first.flatMap { song in Self.savedSpots(root.key).at[song.path]?.seconds }
+            if elsewhere(.now, rest, root, rest.count == 1 ? place : nil, { [weak self] in
+                self?.play(songs, start: start, root: root, stamp: stamp, shuffle: shuffle, list: list)
+            }) { return }
+        }
         self.root = root
         self.stamp = stamp ?? Date()
         lineup = Lineup(songs, start: start, shuffle: shuffle)
@@ -419,11 +461,13 @@ final class Player: NSObject, ObservableObject {
         queueChanged()
     }
     func playNext(_ songs: [Track], root: MusicRoot?, stamp: Date?) {
+        if let root, let elsewhere, !songs.isEmpty, elsewhere(.next, songs, root, nil, { [weak self] in self?.playNext(songs, root: root, stamp: stamp) }) { return }
         guard track != nil else { play(songs, root: root, stamp: stamp); return }
         lineup.playNext(songs)
         queueChanged()
     }
     func addToEnd(_ songs: [Track], root: MusicRoot?, stamp: Date?) {
+        if let root, let elsewhere, !songs.isEmpty, elsewhere(.end, songs, root, nil, { [weak self] in self?.addToEnd(songs, root: root, stamp: stamp) }) { return }
         guard track != nil else { play(songs, root: root, stamp: stamp); return }
         lineup.append(songs)
         queueChanged()
@@ -470,7 +514,7 @@ final class Player: NSObject, ObservableObject {
         if track?.folder != current.folder { cover = nil }
         track = current
         tags = Tags()
-        duration = 0
+        duration = root.lengths[current.path] ?? 0
         clock.seconds = 0
         format = current.format
         metadata?.cancel()
@@ -479,9 +523,15 @@ final class Player: NSObject, ObservableObject {
             guard let self, !Task.isCancelled else { return }
             self.tags = tags
             self.publish()
-            let image = await Artwork.shared.load([current], root: root, stamp: stamp, large: true)
+            var image = await Artwork.shared.load([current], root: root, stamp: stamp, large: true)
+            // The Mac may be slow to answer, or the song may still be on its way with its cover inside.
+            for _ in 0..<5 where image == nil && root.mac {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+                image = await Artwork.shared.load([current], root: root, stamp: stamp, large: true)
+            }
             guard !Task.isCancelled else { return }
-            self.cover = image
+            // On the Mac's albums, the last song's cover is better than none.
+            if image != nil || !root.mac { self.cover = image }
             self.publish()
         }
     }
@@ -572,7 +622,7 @@ final class Player: NSObject, ObservableObject {
         guard ready == nil, preparing == nil, let next = blending, let root else { return }
         let ticket = generation
         preparing = Task { [weak self] in
-            let file = try? await Task.detached(priority: .userInitiated) { try coordinatedFile(next, root) }.value
+            let file = try? await openSong(next, root)
             guard let self, !Task.isCancelled, self.generation == ticket, self.playing else { return }
             self.preparing = nil
             if let file, Blend.fits(Double(file.length) / file.processingFormat.sampleRate, self.crossfade) {
@@ -633,7 +683,7 @@ final class Player: NSObject, ObservableObject {
         guard staged == nil, staging == nil, !stageFailed, let next = upcoming, let root else { return }
         let ticket = generation
         staging = Task { [weak self] in
-            let file = try? await Task.detached(priority: .userInitiated) { try coordinatedFile(next, root) }.value
+            let file = try? await openSong(next, root)
             guard let self, !Task.isCancelled, self.generation == ticket, self.playing else { return }
             self.staging = nil
             // Too late to join cleanly, or a file of another kind: the usual change of song takes over.
@@ -721,6 +771,8 @@ final class Player: NSObject, ObservableObject {
     func clear() {
         pause()
         metadata?.cancel()
+        ahead?.work.cancel()
+        ahead = nil
         lineup = Lineup()
         root = nil
         track = nil
@@ -763,11 +815,12 @@ final class Player: NSObject, ObservableObject {
         let ticket = generation
         loading = true
         clock.seconds = seconds
+        // iOS would put Mizzle to sleep if a song took a while to come with the screen off.
+        let hold = root.mac ? Awhile("Song from the Mac") : nil
         opening = Task { [weak self] in
+            defer { hold?.end() }
             do {
-                let file = try await Task.detached(priority: .userInitiated) {
-                    try coordinatedFile(track,root)
-                }.value
+                let file = try await openSong(track, root)
                 guard let self, !Task.isCancelled, self.generation == ticket else { return }
                 if let old = self.resting {
                     await old.quiet()
@@ -807,8 +860,29 @@ final class Player: NSObject, ObservableObject {
             }
         }
     }
+    private var ahead: (id: String, work: Task<Void,Never>)?
+    /// Brings the next song over from the Mac while this one plays, so there's no wait between them.
+    private func fetchAhead() {
+        guard let root, root.mac, let next = repeatMode.index(after: index, count: queue.count, natural: true), next != index else { return }
+        // Two songs, so a short loss of the Mac isn't heard. Only one when they're long.
+        var songs = [queue[next]]
+        if let then = repeatMode.index(after: next, count: queue.count, natural: true), then != index, then != next,
+           songs[0].bytes + queue[then].bytes < 400_000_000 { songs.append(queue[then]) }
+        let id = songs.map(\.id).joined(separator: "|")
+        guard ahead?.id != id else { return }
+        let old = ahead?.work
+        ahead = (id, Task {
+            for song in songs {
+                if Task.isCancelled { return }
+                _ = try? await MacSongs.shared.get(root.onMac(song), early: true)
+            }
+        })
+        // After the new one has asked, so a song that both want isn't stopped and started again.
+        Task { await Task.yield(); old?.cancel() }
+    }
     private func updateClock() {
         guard let graph, playing else { return }
+        fetchAhead()
         if !graph.engine.isRunning {
             pause()
             return
