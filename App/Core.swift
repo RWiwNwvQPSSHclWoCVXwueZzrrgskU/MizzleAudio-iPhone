@@ -345,6 +345,73 @@ enum Stop: Hashable, Sendable {
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
+/// Albums ticked on the album screens, in the order they were tapped.
+struct Picks: Sendable {
+    private(set) var albums: [Album] = []
+    private var ids = Set<String>()
+    private(set) var bytes: Int64 = 0
+    func has(_ album: Album) -> Bool { ids.contains(album.id) }
+    mutating func toggle(_ album: Album) { if has(album) { drop([album]) } else { add([album]) } }
+    mutating func add(_ more: [Album]) {
+        for album in more where ids.insert(album.id).inserted {
+            albums.append(album)
+            bytes += album.songs.reduce(0) { $0 + $1.bytes }
+        }
+    }
+    mutating func drop(_ some: [Album]) {
+        let gone = Set(some.map(\.id)).intersection(ids)
+        if gone.isEmpty { return }
+        ids.subtract(gone)
+        albums.removeAll { gone.contains($0.id) }
+        bytes = albums.reduce(0) { $0 + $1.songs.reduce(0) { $0 + $1.bytes } }
+    }
+    /// Each song once, even when two of the albums share it.
+    var songs: [Track] {
+        var seen = Set<String>()
+        return albums.flatMap(\.songs).filter { seen.insert($0.path).inserted }
+    }
+}
+
+/// How the songs being copied from the Mac are getting on.
+struct Copying: Equatable, Sendable {
+    private(set) var asked: [String: Int64] = [:]       // path and size
+    private(set) var arrived = Set<String>()
+    /// These couldn't be had last time. They're tried again quietly.
+    private(set) var missed = Set<String>()
+    struct Finished: Equatable, Sendable { var songs: Int; var missed: Int }
+    private(set) var finished: Finished?
+    var isGoing: Bool { !asked.isEmpty }
+    var total: Int { asked.count }
+    var done: Int { arrived.count }
+    var bytes: Int64 { asked.values.reduce(0, +) }
+    var bytesDone: Int64 { arrived.reduce(0) { $0 + (asked[$1] ?? 0) } }
+    /// The person asked for these, so whatever went wrong before is forgotten.
+    mutating func ask(_ songs: [Track]) {
+        finished = nil
+        for song in songs { missed.remove(song.path); if asked[song.path] == nil { asked[song.path] = song.bytes } }
+    }
+    /// What's here and what isn't, before starting.
+    mutating func begin(_ wanted: [Track], here: Set<String>) {
+        for song in wanted where !here.contains(song.path) && !missed.contains(song.path) { asked[song.path] = song.bytes }
+        arrived = here.intersection(asked.keys)
+        // Asked for, and here all along.
+        let known = Set(wanted.map(\.path))
+        asked = asked.filter { known.contains($0.key) }
+        arrived.formIntersection(asked.keys)
+    }
+    mutating func came(_ path: String) { if asked[path] != nil { arrived.insert(path) } }
+    mutating func drop(_ paths: [String]) { for path in paths { asked[path] = nil; arrived.remove(path); missed.remove(path) } }
+    mutating func end() {
+        guard isGoing else { return }
+        missed.formUnion(Set(asked.keys).subtracting(arrived))
+        finished = Finished(songs: done, missed: total - done)
+        asked = [:]
+        arrived = []
+    }
+    mutating func seen() { finished = nil }
+    mutating func retry() { missed = []; finished = nil }
+}
+
 struct Genre: Identifiable, Sendable {
     let id: String
     let name: String

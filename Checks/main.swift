@@ -164,6 +164,24 @@ check(carried.marked([plain], "USB")[plain.marked("USB").revision]?.artist == "H
 let both2 = Catalogue(sorted: [plain, plain.marked("USB")])
 check(both2.byPath.count == 2 && both2.albums.count == 2, "The same album in two folders is kept apart")
 
+// Picking albums
+let pickA = Album(id: "a", songs: [track("Pearl Jam/Ten/1.mp3"), track("Pearl Jam/Ten/2.mp3")], title: "A"), pickB = Album(id: "b", songs: [track("Pearl Jam/Ten/2.mp3"), track("Queen/Jazz/1.mp3")], title: "B")
+var ticked = Picks(); ticked.toggle(pickB); ticked.add([pickA, pickB])
+check(ticked.albums.map(\.id) == ["b", "a"] && ticked.songs.map(\.path) == ["Pearl Jam/Ten/2.mp3", "Queen/Jazz/1.mp3", "Pearl Jam/Ten/1.mp3"], "Picked in the order tapped, each song once")
+check(ticked.bytes == (pickA.songs + pickB.songs).reduce(0) { $0 + $1.bytes }, "Adds up their size")
+ticked.toggle(pickB); check(!ticked.has(pickB) && ticked.has(pickA) && ticked.albums.count == 1 && ticked.bytes == pickA.songs.reduce(0) { $0 + $1.bytes }, "Tapped again: let go")
+ticked.drop([pickA, pickB]); check(ticked.albums.isEmpty && ticked.bytes == 0 && ticked.songs.isEmpty, "None left")
+
+// Copying
+let three = ["Cher/Believe/1.mp3", "Cher/Believe/2.mp3", "Cher/Believe/3.mp3"].map { track($0) }
+var copying = Copying(); copying.begin(three, here: Set(three.map(\.path))); check(!copying.isGoing && copying.finished == nil, "Everything here already: nothing to show")
+copying.ask(three); copying.begin(three, here: ["Cher/Believe/1.mp3"]); check(copying.isGoing && copying.total == 3 && copying.done == 1, "Counts what was asked for")
+copying.came("Cher/Believe/2.mp3"); check(copying.done == 2 && copying.finished == nil, "Counts them as they come")
+copying.end(); check(!copying.isGoing && copying.finished == .init(songs: 2, missed: 1), "Says it's finished, and that one is missing")
+copying.seen(); copying.begin(three, here: ["Cher/Believe/1.mp3", "Cher/Believe/2.mp3"]); copying.end(); check(!copying.isGoing && copying.finished == nil, "One that can't be had isn't mentioned every time")
+copying.retry(); copying.begin(three, here: ["Cher/Believe/1.mp3", "Cher/Believe/2.mp3"]); check(copying.total == 1, "Until it's tried again")
+copying.drop(["Cher/Believe/3.mp3"]); check(!copying.isGoing, "Stopped"); copying.end(); check(copying.finished == nil, "Stopping isn't finishing")
+
 // Genres
 check(GenreName.value("(17)") == "Rock" && GenreName.value("18") == "Techno" && GenreName.value(" Trip-Hop ") == "Trip-Hop" && GenreName.value("80") == "80" && GenreName.value(Data([0, 18])) == "Rock" && GenreName.value(Data([0, 0])) == nil, "Genres kept as numbers get their names")
 check(GenreName.isGenre("id3/TCON") && GenreName.isGenre("itsk/%A9gen") && GenreName.isGenre("itsk/gnre") && GenreName.isGenre("vorb/GENRE") && !GenreName.isGenre("id3/TIT2"), "Finds the genre in MP3, M4A and FLAC")

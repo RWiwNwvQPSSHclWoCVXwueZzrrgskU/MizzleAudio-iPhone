@@ -2,7 +2,7 @@
 
 A music player for your own files. It plays them right where they are on your iPhone, with no account, no ads and no tracking.
 
-Version 0.11.0, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
+Version 0.12.0, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
 
 ## What it does
 
@@ -25,7 +25,7 @@ Version 0.11.0, for iOS 17 or later. Free and open source. There is a [Mac versi
   - **Remote:** see what the Mac is playing, with its cover, and control it: play, pause, skip, position, shuffle, repeat and volume.
   - **The Mac's whole library on your iPhone**, even with no music on it. A button beside the search box changes between the two libraries, and each has its own playlists and history.
   - **Listen on either one:** play it on the Mac, or have the songs sent to the iPhone as they're needed. It works with the screen locked.
-  - **Keep on this iPhone:** copy the Mac's albums or playlists to the iPhone, to play anywhere with no Mac or Wi-Fi.
+  - **Keep on this iPhone:** copy the Mac's albums or playlists to the iPhone, to play anywhere with no Mac or Wi-Fi. They go in **From the Mac**, inside Mizzle's own folder in the Files app, and join the iPhone's own library. Tick several albums with **Select** to keep them all at once. A bar shows how the copying is going and says when it's finished.
 - A sleep timer that fades out, or stops after the current song.
 - Picks up where you left off, and remembers your place in every recording over 20 minutes. Continue listening shows the unfinished ones, with how much is left.
 - Works with the lock screen, headphone buttons, AirPlay and Bluetooth.
@@ -61,7 +61,7 @@ Music you put in Mizzle's own folder is deleted if you delete the app, so keep a
 - Newest goes by each file's date, which may not be the day you added it.
 - Copy-protected files and surround sound aren't supported.
 - There is no CarPlay screen. Playing over the car's Bluetooth works.
-- It is an early version, tested by its maker on two iPhones. Keep a backup of your music, as you should anyway.
+- It is an early version, tested by its maker on an iPhone Duo, an iPhone 18 Pro and an iPhone 17 Pro. Keep a backup of your music, as you should anyway.
 
 ## Privacy
 

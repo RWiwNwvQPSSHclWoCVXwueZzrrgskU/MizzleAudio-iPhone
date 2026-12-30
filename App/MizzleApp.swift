@@ -10,6 +10,10 @@ final class Stage: ObservableObject {
     @Published var adding: Adding?
     /// The song whose information is showing.
     @Published var inspecting: Track?
+    /// Albums are being ticked, on whichever pages are opened, until something is done with them.
+    @Published var picking = false
+    @Published var picks = Picks()
+    func stopPicking() { picking = false; picks = Picks() }
     @Published var tab = 0
     /// Set to bring the player up from somewhere else. Home does it.
     @Published var wantsPlayer = false
@@ -161,6 +165,7 @@ struct Home: View {
             player.restore(library.catalogue.byPath, root: library.root, stamp: date)
         }
         .onChange(of: library.root?.key) { previous, next in
+            if previous != next { stage.stopPicking() }
             if previous != nil && previous != next { player.clear(); stage.tab = 0; stage.path = []; full = false }
         }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.folder], allowsMultipleSelection:false) { result in
@@ -183,7 +188,9 @@ struct Home: View {
         // The page ends where the player bar begins, so the last row can always be reached.
         VStack(spacing:0) {
             pages
-            if (player.track != nil || link.onMac) && !beside {
+            CopyBar()
+            if stage.picking { PickBar() }
+            else if (player.track != nil || link.onMac) && !beside {
                 MiniPlayer { if stage.wide { stage.show(.split) } else { full = true } }
             }
         }
@@ -199,13 +206,15 @@ private struct WithMac: ViewModifier {
     @EnvironmentObject private var keeper: Keeper
     @Environment(\.scenePhase) private var phase
     /// Music from the Mac is playing here. iOS lets that carry on with the screen off, and the next song still has to come over.
-    private var needed: Bool { library.showsMac && (player.playing || player.loading) }
+    private var needed: Bool { (library.showsMac || keeper.copying.isGoing) && (player.playing || player.loading) }
     func body(content: Content) -> some View {
         content
             .onAppear {
                 link.shelfCame = { [weak library] in library?.showMac($0) }
                 link.haveStamp = { [weak library] in library?.showsMac == true ? library?.macStamp : nil }
                 link.arrived = { [weak library] in library?.morePictures() }
+                keeper.moved = { [weak library] in library?.keptChanged() }
+                library.keptChanged()
                 link.wake(true)
                 player.elsewhere = { [weak link] how, songs, root, place, here in
                     link?.take(how, songs, from: root, at: place, here: here) ?? false
@@ -218,6 +227,8 @@ private struct WithMac: ViewModifier {
             .onChange(of: needed) { _, now in if !now && phase == .background { link.wake(false) } }
             .onChange(of: library.date) { _, _ in if let root = library.root { keeper.follow(root, library.catalogue.byPath) } }
             .onChange(of: keeper.isBusy) { _, busy in link.copying = busy }
+            // iOS stops Mizzle soon after the screen goes off, so it stays on until the copying is done.
+            .onChange(of: keeper.copying.isGoing && link.phase == .ready) { _, on in UIApplication.shared.isIdleTimerDisabled = on }
             // One or the other: choosing the Mac pauses this iPhone, and playing something here comes back to it.
             .onChange(of: link.onMac) { _, on in if on && (player.playing || player.loading) { player.pause() } }
             .onChange(of: player.playing) { _, on in if on { link.onMac = false } }
@@ -404,11 +415,11 @@ struct Options: View {
                         }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("This erases your playlists, favourites, saved album tags and settings in Mizzle, and can’t be undone. Your music files are not touched.")
+                        Text("This erases your playlists, favourites, saved album tags and settings in Mizzle, and can’t be undone. Albums kept from your Mac are taken off. Your other music files are not touched.")
                     }
-            } footer: { Text("Takes Mizzle back to how it was when it was first installed. Your music files are never deleted.") }
+            } footer: { Text("Takes Mizzle back to how it was when it was first installed. Only albums kept from your Mac are deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.11.0")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.12.0")
             }
     }
     @ViewBuilder private var folderSections: some View {
@@ -540,7 +551,8 @@ struct Options: View {
             Section("Playing on your Mac") {
                 explain("desktopcomputer", "This iPhone or your Mac, in the player", "Once they’re paired, this switch turns the player into a remote for Mizzle on your Mac. While the Mac is chosen, any album, song or playlist you tap plays there. Choose this iPhone to hear it here instead. The Mac’s music comes over your Wi-Fi, one song ahead.")
                 explain("iphone", "Beside the search box, in the Library", "Changes between this iPhone’s music and your Mac’s. The Mac’s whole library can be looked through here, even with no music on this iPhone. Your own library, playlists and history are kept, and come back when you change to it.")
-                explain("arrow.down.circle", "Keep on this iPhone, on the Mac’s albums", "Copies an album or playlist here, so it plays without your Mac or Wi-Fi. They’re all listed in Playlists.")
+                explain("checkmark.circle", "Select, on the album screens", "Tick as many albums as you like, on one page or several, then keep them on this iPhone, add them to a playlist or play them. You can also hold an album and choose Select albums. While albums are copying, a bar above the player shows how far it’s got and says when it’s finished.")
+                explain("arrow.down.circle", "Keep on this iPhone, on the Mac’s albums", "Copies an album or playlist here, so it plays without your Mac or Wi-Fi. They’re all listed in Playlists, and join this iPhone’s own albums. In the Files app they’re in Mizzle Audio, in From the Mac.")
             }
             Section("Adding to a playlist") {
                 explain("text.badge.plus", "From the player", "Tap this button to put the song that’s playing in a playlist, or start a new one.")

@@ -282,7 +282,7 @@ struct MacShelfSection: View {
                 Button("Clear them") { Task { await MacSongs.shared.clear(); kept = 0 } }.disabled(player.playing || player.loading)
             }
         } header: { Text("Library from the Mac") } footer: {
-            Text("The list updates each time this iPhone finds your Mac. Covers arrive as you scroll, or all at once with the button. Keep Mizzle open while they download. Songs you’ve played lately stay for a while, up to 3 GB, and the oldest make way for new ones. Albums you keep stay until you take them off.")
+            Text("The list updates each time this iPhone finds your Mac. Covers arrive as you scroll, or all at once with the button. Keep Mizzle open while they download. Songs you’ve played lately stay for a while, up to 3 GB, and the oldest make way for new ones. Albums you keep go in From the Mac, in Mizzle’s own folder in the Files app, and stay until you take them off.")
         }
         .task { kept = await MacSongs.shared.size() }
     }

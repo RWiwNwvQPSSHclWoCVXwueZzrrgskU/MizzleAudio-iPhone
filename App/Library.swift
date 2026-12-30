@@ -26,6 +26,44 @@ enum OwnFolder {
     }
 }
 
+/// Albums kept from the Mac, in Mizzle's own folder where Files shows them.
+enum KeptFolder {
+    static let name = "From the Mac"
+    static let url = OwnFolder.url.appendingPathComponent(name, isDirectory: true)
+    /// The song's place on the Mac, or nil when it isn't one of these.
+    static func place(_ path: String) -> String? { path.hasPrefix(name + "/") ? String(path.dropFirst(name.count + 1)) : nil }
+    /// What stays the same wherever a song's folder is put: its album folder, its name and its size.
+    static func mark(_ track: Track, _ path: String) -> String { path.split(separator: "/").suffix(2).joined(separator: "/") + "|\(track.bytes)" }
+
+    /// Songs the person has in another folder already aren't shown a second time. `kept` has what to show, and its place on the Mac.
+    static func merge(_ parts: [Part]) -> (songs: [Track], kept: [String: String]) {
+        let own = parts.first { $0.folder.key == OwnFolder.key }
+        let mine = (own?.tracks ?? []).filter { place($0.path) != nil }
+        if mine.isEmpty { return (parts.flatMap { part in part.tracks.map { $0.marked(part.mark) } }, [:]) }
+        let wanted = Set(mine.map { mark($0, $0.path) })
+        var twins: [String: String] = [:]
+        var songs: [Track] = []
+        for part in parts {
+            for track in part.tracks where part.folder.key != OwnFolder.key || place(track.path) == nil {
+                let shown = track.marked(part.mark)
+                songs.append(shown)
+                let m = mark(track, track.path)
+                if wanted.contains(m), twins[m] == nil { twins[m] = shown.path }
+            }
+        }
+        var kept: [String: String] = [:]
+        for track in mine {
+            if let twin = twins[mark(track, track.path)] { kept[twin] = place(track.path) }
+            else {
+                let shown = track.marked(own?.mark ?? "")
+                songs.append(shown)
+                kept[shown.path] = place(track.path)
+            }
+        }
+        return (songs, kept)
+    }
+}
+
 /// One folder, with permission to read it for as long as this is kept.
 final class MusicFolder: @unchecked Sendable {
     let url: URL
@@ -97,6 +135,8 @@ final class MusicRoot: @unchecked Sendable {
     func sending(_ track: Track) -> RemoteSong {
         guard let (i, path) = FolderBook.owner(of: track.path, marks: marks) else { return RemoteSong(path: track.path, folder: "", bytes: track.bytes) }
         if mac { return RemoteSong(path: parts[i].folder.file(path).path, folder: RemoteSong.onMac, bytes: track.bytes) }
+        // One kept from the Mac is looked for where it came from.
+        if parts[i].folder.key == OwnFolder.key, let place = KeptFolder.place(path) { return RemoteSong(path: place, folder: "", bytes: track.bytes) }
         return RemoteSong(path: path, folder: parts[i].folder.url.lastPathComponent, bytes: track.bytes)
     }
     /// The Mac's own copy, for bringing it over.
@@ -622,9 +662,34 @@ final class Library: ObservableObject {
             if !book.followed.isEmpty { saveBook() }
         }
         if defaults.bool(forKey: "showsMac"), FileManager.default.fileExists(atPath: MacShelf.file.path) { showMac(nil); return }
-        guard !book.key.isEmpty else { return }
-        readLists(book.key)
-        gather(scan: [])
+        if !book.key.isEmpty { readLists(book.key) }
+        openPhone()
+    }
+    /// The iPhone's own library, looking in Mizzle's folder first if albums have been kept or taken off since.
+    private func openPhone() {
+        let stale = defaults.bool(forKey: Keeper.stale)
+        if stale && !followsOwn {
+            if FileManager.default.fileExists(atPath: KeptFolder.url.path) { useKept(); return }
+            defaults.set(false, forKey: Keeper.stale)
+        }
+        if !book.key.isEmpty { gather(scan: stale && followsOwn ? [OwnFolder.key] : []) }
+    }
+    /// Follows Mizzle's own folder for the kept albums, without adding the sample music.
+    func useKept() {
+        guard let folder = try? MusicFolder(OwnFolder.url, key: OwnFolder.key) else { return }
+        gather(scan: [OwnFolder.key], adding: (Source(key: OwnFolder.key, bookmark: Data(), name: OwnFolder.name), folder))
+    }
+    /// Albums have been kept or taken off. While the Mac's library is showing it can wait.
+    func keptChanged() {
+        guard began, !defaults.bool(forKey: "showsMac"), !scanning, defaults.bool(forKey: Keeper.stale) else { return }
+        openPhone()
+    }
+    /// Songs kept from the Mac, by path in this library, with their place on the Mac.
+    @Published private(set) var kept: [String: String] = [:]
+    /// Whether this is the kept copy itself, not one the person already had.
+    func isKeptCopy(_ track: Track) -> Bool {
+        guard kept[track.path] != nil, let part = root?.part(of: track), part.folder.key == OwnFolder.key else { return false }
+        return root?.file(track).path.hasPrefix(KeptFolder.url.path + "/") == true
     }
     private func readLists(_ key: String) {
         favourites = Set(defaults.stringArray(forKey: "stars-" + key) ?? [])
@@ -672,6 +737,7 @@ final class Library: ObservableObject {
             root = MusicRoot(key: Self.macKey, parts: [Part(folder: folder, mark: "", tracks: shelf.tracks, date: Date(timeIntervalSince1970: 0))],
                              mac: true, lengths: shelf.lengths, names: shelf.names)
             macStamp = shelf.stamp
+            kept = [:]
             macTitles = index
             titles = useTitles ? index : nil
             tagsSaved = false
@@ -684,7 +750,8 @@ final class Library: ObservableObject {
     /// Goes back to the music on this iPhone, or to the welcome screen when there isn't any.
     func usePhone() {
         defaults.set(false, forKey: "showsMac")
-        guard book.key.isEmpty else { gather(scan: []); return }
+        let new = defaults.bool(forKey: Keeper.stale) && FileManager.default.fileExists(atPath: KeptFolder.url.path)
+        guard book.key.isEmpty && !new else { openPhone(); return }
         stopScan()
         cancelAlbums()
         arranging = UUID()
@@ -863,6 +930,9 @@ final class Library: ObservableObject {
         if let adding { jobs.append((adding.folder, nil)) }
         let new = adding?.folder.key
         let list = jobs
+        // Cleared before looking, so a song that arrives during the scan asks for another.
+        let looks = scan.contains(OwnFolder.key) && defaults.bool(forKey: Keeper.stale)
+        if looks { defaults.set(false, forKey: Keeper.stale) }
         let worker = Task.detached(priority: .utility) { [weak self] () throws -> [Found] in
             var results: [Found] = []
             var before = 0
@@ -900,7 +970,7 @@ final class Library: ObservableObject {
         work = Task {
             do {
                 let results = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
-                guard operation == ticket else { return }
+                guard operation == ticket else { if looks { defaults.set(true, forKey: Keeper.stale) }; return }
                 if showsMac {
                     defaults.set(false, forKey: "showsMac")
                     readLists(book.key)
@@ -917,6 +987,7 @@ final class Library: ObservableObject {
                 else if results.contains(where: { !$0.saved }) { problem = "Music is ready, but the index couldn’t be saved. Check free space." }
                 assemble(ticket)
             } catch {
+                if looks { defaults.set(true, forKey: Keeper.stale) }
                 guard operation == ticket else { return }
                 scanning = false
                 work = nil
@@ -952,9 +1023,10 @@ final class Library: ObservableObject {
         let next = MusicRoot(key: book.key, parts: ready)
         let wanted = useTitles
         work = Task {
-            let (library, index) = await Task.detached(priority: .userInitiated) { () -> (Catalogue, TitleIndex?) in
-                let library = Catalogue(sorted: ready.flatMap { part in part.tracks.map { $0.marked(part.mark) } })
-                return (library, wanted ? AlbumReader.opening(ready, library) : nil)
+            let (library, index, fromMac) = await Task.detached(priority: .userInitiated) { () -> (Catalogue, TitleIndex?, [String: String]) in
+                let merged = KeptFolder.merge(ready)
+                let library = Catalogue(sorted: merged.songs)
+                return (library, wanted ? AlbumReader.opening(ready, library) : nil, merged.kept)
             }.value
             guard operation == ticket else { return }
             folders = book.followed.map { FolderRow(id: $0.key, name: $0.name, tracks: parts[$0.key]?.tracks.count) }
@@ -963,11 +1035,13 @@ final class Library: ObservableObject {
             titles = useTitles ? index : nil
             tagsSaved = false
             catalogue = library
+            kept = fromMac
             date = Date()
             arrange()
             scanning = false
             work = nil
             readAlbums()
+            keptChanged()
         }
     }
 

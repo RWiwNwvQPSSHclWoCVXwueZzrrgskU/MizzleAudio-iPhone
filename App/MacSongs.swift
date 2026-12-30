@@ -25,9 +25,30 @@ enum MacSongIssue: LocalizedError, Equatable {
     }
 }
 
-/// Songs brought over from the Mac to play here. The last few gigabytes are kept, so going back to one is instant.
+/// Which kept song is where in the Mizzle folder. Read from the screen as well, so it has a lock of its own.
+private final class Places: @unchecked Sendable {
+    private let lock = NSLock()
+    private var at: [String: String]
+    private let file: URL
+    init(_ file: URL) {
+        self.file = file
+        at = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+    }
+    var all: [String: String] { lock.lock(); defer { lock.unlock() }; return at }
+    subscript(_ name: String) -> String? {
+        get { lock.lock(); defer { lock.unlock() }; return at[name] }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            at[name] = newValue
+            try? JSONEncoder().encode(at).write(to: file, options: .atomic)
+        }
+    }
+}
+
+/// Songs brought over from the Mac to play here. The last few gigabytes stay for a while, so going back to one is instant.
+/// Songs the person keeps go in the Mizzle folder, in the same folders as on the Mac, where Files shows them.
 actor MacSongs {
-    static let shared = MacSongs(folder: Store.folder.appendingPathComponent("From the Mac", isDirectory: true)) { song, from, count in
+    static let shared = MacSongs(folder: Store.folder.appendingPathComponent("From the Mac", isDirectory: true), home: KeptFolder.url) { song, from, count in
         try await MacLink.song(song.path, bytes: song.bytes, from: from, count: count)
     }
     typealias Fetch = @Sendable (MacSong, Int64, Int) async throws -> Data
@@ -52,20 +73,86 @@ actor MacSongs {
     /// The one asked for last to be played now.
     private var playing: String?
     /// Nor are the ones the person has asked to keep. They don't count towards the limit either.
-    private var kept = Set<String>()
-    func keep(_ names: Set<String>) {
-        let gone = kept.subtracting(names)
-        kept = names
+    private var kept: [String: String] = [:]        // the song's name here, and its place in the Mizzle folder
+    private let home: URL
+    private nonisolated let places: Places
+    /// Says whether anything moved, and which songs were deleted in Files. Those aren't wanted any more, unless they're in `again`.
+    @discardableResult
+    func keep(_ wanted: [String: String], again: Set<String> = []) -> (moved: Bool, lost: Set<String>) {
+        var moved = false, lost = Set<String>()
+        for (name, place) in places.all {
+            if !FileManager.default.fileExists(atPath: home.appendingPathComponent(place).path) {
+                places[name] = nil
+                moved = true
+                if wanted[name] != nil && !again.contains(name) { lost.insert(name) }
+            } else if wanted[name] == nil { takeOut(name, place); moved = true }
+        }
+        let gone = Set(kept.keys).subtracting(wanted.keys)
+        kept = wanted.filter { !lost.contains($0.key) }
+        // Played lately, or kept by an older Mizzle: it only has to change places.
+        for (name, place) in kept where places[name] == nil {
+            let file = folder.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: file.path), putAway(name, place, file) != nil { moved = true }
+        }
         // The space comes back straight away. One that may be playing goes later, with the rest.
         for name in gone where name != playing {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
             if jobs[name] == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name + ".part")) }
         }
+        return (moved, lost)
     }
-    func keptSize() -> Int64 { files().reduce(0) { $0 + (kept.contains($1.name) ? $1.size : 0) } }
+    /// Puts a whole song in the Mizzle folder. Never replaces a file that Mizzle didn't put there.
+    private func putAway(_ name: String, _ place: String, _ from: URL) -> URL? {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: home.path) {
+            try? fm.createDirectory(at: home, withIntermediateDirectories: true)
+            // It can always be fetched again, so it needn't fill up a backup.
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var url = home
+            try? url.setResourceValues(values)
+        }
+        let ending = (place as NSString).pathExtension, stem = (place as NSString).deletingPathExtension
+        var spot = place, n = 2
+        while fm.fileExists(atPath: home.appendingPathComponent(spot).path) {
+            spot = "\(stem) \(n).\(ending)"
+            n += 1
+        }
+        let to = home.appendingPathComponent(spot)
+        do {
+            try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: from, to: to)
+        } catch { return nil }
+        places[name] = spot
+        return to
+    }
+    /// Takes a song out of the Mizzle folder, and any folders that leaves empty.
+    private func takeOut(_ name: String, _ place: String) {
+        let fm = FileManager.default, file = home.appendingPathComponent(place)
+        // One that may be playing goes with the songs played lately instead.
+        if name == playing { try? fm.moveItem(at: file, to: folder.appendingPathComponent(name)) }
+        else { try? fm.removeItem(at: file) }
+        places[name] = nil
+        var up = (place as NSString).deletingLastPathComponent
+        while true {
+            let above = up.isEmpty ? home : home.appendingPathComponent(up)
+            guard let left = try? fm.contentsOfDirectory(atPath: above.path), left.allSatisfy({ $0 == ".DS_Store" }) else { return }
+            try? fm.removeItem(at: above)
+            if up.isEmpty { return }
+            up = (up as NSString).deletingLastPathComponent
+        }
+    }
+    func keptSize() -> Int64 {
+        kept.keys.reduce(0) { total, name in
+            let file = places[name].map { home.appendingPathComponent($0) } ?? folder.appendingPathComponent(name)
+            return total + (((try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+    }
 
-    init(folder: URL, limit: Int64 = 3_000_000_000, patience: Int = 45, fetch: @escaping Fetch) {
+    init(folder: URL, home: URL? = nil, limit: Int64 = 3_000_000_000, patience: Int = 45, fetch: @escaping Fetch) {
         self.folder = folder
+        self.home = home ?? folder.appendingPathExtension("kept")
+        places = Places(folder.appendingPathExtension("json"))
         self.limit = limit
         self.patience = patience
         self.fetch = fetch
@@ -73,7 +160,8 @@ actor MacSongs {
     }
 
     nonisolated func here(_ song: MacSong) -> URL? {
-        let file = folder.appendingPathComponent(song.name)
+        let name = song.name
+        let file = places[name].map { home.appendingPathComponent($0) } ?? folder.appendingPathComponent(name)
         guard let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value, size == song.bytes else { return nil }
         return file
     }
@@ -88,7 +176,7 @@ actor MacSongs {
         if recent.count > 4 { recent.removeFirst() }
         if !early { playing = name }
         if let file = here(song) {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+            if places[name] == nil { try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path) }
             return file
         }
         guard Track.formats.contains((song.path as NSString).pathExtension.lowercased()) else {
@@ -148,6 +236,11 @@ actor MacSongs {
         }
         try out.close()
         try Task.checkCancellation()
+        if let place = kept[song.name] {
+            // A damaged copy of our own makes way for this one.
+            if let old = places[song.name] { takeOut(song.name, old) }
+            if let put = putAway(song.name, place, half) { return put }
+        }
         try? fm.removeItem(at: file)
         try fm.moveItem(at: half, to: file)
         return file
@@ -185,7 +278,7 @@ actor MacSongs {
     }
     /// Clears away what was played longest ago.
     private func makeRoom(for bytes: Int64, keeping half: String) {
-        var all = files().filter { !kept.contains($0.name) }
+        var all = files().filter { kept[$0.name] == nil }
         let safe = Set(recent + jobs.keys.map { $0 + ".part" } + [half])
         var total = all.reduce(0) { $0 + $1.size } + bytes
         all.sort { $0.date < $1.date }
@@ -195,10 +288,13 @@ actor MacSongs {
     }
     /// What's here for now, not counting what's being kept.
     func size() -> Int64 { files().reduce(0) { $0 + (isKept($1.name) ? 0 : $1.size) } }
-    private func isKept(_ name: String) -> Bool { kept.contains(name) || (name.hasSuffix(".part") && kept.contains(String(name.dropLast(5)))) }
+    private func isKept(_ name: String) -> Bool { kept[name] != nil || (name.hasSuffix(".part") && kept[String(name.dropLast(5))] != nil) }
     func clear(all: Bool = false) {
-        if all { kept = [] }
-        for (name, job) in jobs where !kept.contains(name) { job.task?.cancel(); jobs[name] = nil }
+        if all {
+            kept = [:]
+            for (name, place) in places.all { takeOut(name, place) }
+        }
+        for (name, job) in jobs where kept[name] == nil { job.task?.cancel(); jobs[name] = nil }
         for file in files() where !isKept(file.name) { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file.name)) }
     }
 }

@@ -36,35 +36,14 @@ struct AlbumTile: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var keeper: Keeper
     var body: some View {
-        NavigationLink(value:Stop.album(album)) {
-            if across == 1 {
-                HStack(spacing:14) {
-                    Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).frame(width:58,height:58)
-                    VStack(alignment:.leading,spacing:4) {
-                        Text(album.title).font(.body.weight(.semibold)).lineLimit(1)
-                        Text(album.artist.isEmpty ? count : "\(album.artist) · \(count)")
-                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength:0)
-                }.contentShape(Rectangle())
-            } else {
-            VStack(alignment:.leading,spacing:4) {
-                Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded)
-                    .overlay(alignment:.bottomTrailing) {
-                        if library.showsMac && !keeper.here.isEmpty && keeper.stage(album.songs) == .all {
-                            Image(systemName:"arrow.down.circle.fill").font(small ? .caption : .body).foregroundStyle(.white)
-                                .shadow(radius:3).padding(7).accessibilityLabel("Kept on this iPhone")
-                        }
-                    }
-                    .padding(.bottom,3)
-                Text(album.title).font(small ? .caption.weight(.semibold) : .subheadline.weight(.semibold)).lineLimit(1)
-                Text(album.artist.isEmpty ? "\(album.songs.count) tracks" : album.artist)
-                    .font(small ? .caption2 : .caption).foregroundStyle(.secondary).lineLimit(1)
-            }.frame(maxWidth:.infinity,alignment:.leading)
-            }
+        Group {
+            if stage.picking {
+                Button { stage.picks.toggle(album) } label: { face }.accessibilityAddTraits(stage.picks.has(album) ? .isSelected : [])
+            } else { NavigationLink(value:Stop.album(album)) { face } }
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button { stage.picking = true; stage.picks.add([album]) } label: { Label("Select albums",systemImage:"checkmark.circle") }
             Button { player.play(album.songs,root:library.root,stamp:library.date) } label: { Label("Play",systemImage:"play") }
             Button { player.playNext(album.songs,root:library.root,stamp:library.date) } label: {
                 Label("Play next",systemImage:"text.line.first.and.arrowtriangle.forward")
@@ -82,6 +61,53 @@ struct AlbumTile: View {
             }
         }
     }
+    private var tick: some View {
+        let on = stage.picks.has(album)
+        return Image(systemName:on ? "checkmark.circle.fill" : "circle").font(small ? .title3 : .title2).symbolRenderingMode(.palette)
+            .foregroundStyle(Color.white,Color.blue).shadow(radius:3)
+    }
+    /// Kept here, or how much of it has arrived so far.
+    @ViewBuilder private var badge: some View {
+        if library.showsMac && !keeper.isEmpty {
+            switch keeper.stage(album.songs) {
+            case .all:
+                // A white arrow on a dark circle, so it shows on pale covers too.
+                Image(systemName:"arrow.down.circle.fill").font(small ? .caption : .body).symbolRenderingMode(.palette)
+                    .foregroundStyle(Color.white,Color.black.opacity(0.7))
+                    .shadow(radius:3).accessibilityLabel("Kept on this iPhone")
+            case .some(let done, let all) where keeper.copying.isGoing:
+                Text("\(done)/\(all)").font(.caption2.bold().monospacedDigit()).foregroundStyle(Color.white)
+                    .padding(.horizontal,7).padding(.vertical,3).background(Color.black.opacity(0.7),in:Capsule())
+                    .accessibilityLabel("\(done) of \(all) songs copied")
+            default: EmptyView()
+            }
+        }
+    }
+    @ViewBuilder private var face: some View {
+            if across == 1 {
+                HStack(spacing:14) {
+                    if stage.picking { tick }
+                    Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded).frame(width:58,height:58)
+                    VStack(alignment:.leading,spacing:4) {
+                        Text(album.title).font(.body.weight(.semibold)).lineLimit(1)
+                        Text(album.artist.isEmpty ? count : "\(album.artist) · \(count)")
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength:0)
+                    badge
+                }.contentShape(Rectangle())
+            } else {
+            VStack(alignment:.leading,spacing:4) {
+                Sleeve(tracks:album.songs, preferEmbedded:album.preferEmbedded)
+                    .overlay(alignment:.bottomTrailing) { badge.padding(7) }
+                    .overlay(alignment:.topTrailing) { if stage.picking { tick.padding(7) } }
+                    .padding(.bottom,3)
+                Text(album.title).font(small ? .caption.weight(.semibold) : .subheadline.weight(.semibold)).lineLimit(1)
+                Text(album.artist.isEmpty ? "\(album.songs.count) tracks" : album.artist)
+                    .font(small ? .caption2 : .caption).foregroundStyle(.secondary).lineLimit(1)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            }
+    }
 }
 
 struct AlbumGrid: View {
@@ -98,6 +124,13 @@ struct AlbumGrid: View {
     var body: some View {
         ScrollViewReader { reader in
             ScrollView {
+                if stage.picking && !albums.isEmpty {
+                    let every = albums.allSatisfy { stage.picks.has($0) }
+                    Button { if every { stage.picks.drop(albums) } else { stage.picks.add(albums) } } label: {
+                        Label(every ? "Select none of these" : "Select all \(albums.count.formatted()) here",systemImage:every ? "circle" : "checkmark.circle.fill")
+                            .font(.subheadline.weight(.medium)).frame(maxWidth:.infinity).frame(height:28)
+                    }.buttonStyle(.bordered).padding(.horizontal).padding(.top,4)
+                }
                 LazyVGrid(columns:columns,alignment:.leading,spacing:across == 2 ? 20 : 14) {
                     ForEach(albums) { album in AlbumTile(album:album,across:across) }
                 }
@@ -157,6 +190,7 @@ struct ArtistView: View {
         }
         .navigationTitle(artist.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement:.topBarTrailing) { SelectButton() } }
         .skinned()
     }
 }
@@ -187,6 +221,7 @@ struct GenreView: View {
         .navigationBarTitleDisplayMode(.inline)
         .skinned()
         .toolbar {
+            ToolbarItem(placement:.topBarTrailing) { SelectButton() }
             ToolbarItem(placement:.topBarTrailing) {
                 Button { player.play(genre.songs,root:library.root,stamp:library.date,shuffle:true) } label: { Label("Shuffle",systemImage:"shuffle") }
             }
@@ -293,17 +328,23 @@ struct Browser: View {
         VStack(spacing:10) {
             searchLine
             if query.isEmpty {
+                HStack(spacing:8) {
                 Picker("Show",selection:$mode) {
                     Text(library.shelf.titled ? "Albums" : "Folders").tag(0)
                     Text("Artists").tag(1)
                     Text("Newest").tag(2)
                     Text("Tracks").tag(3)
-                }.pickerStyle(.segmented).padding(.horizontal)
+                }.pickerStyle(.segmented)
+                if mode == 0 || mode == 2 { SelectButton().buttonStyle(.plain).foregroundStyle(look.accent) }
+                }.padding(.horizontal)
             } else if !searching {
+                HStack(spacing:8) {
                 Picker("Results",selection:$showSongs) {
                     Text("Albums · \(albumResults.count.formatted())").tag(false)
                     Text("Songs · \(results.count.formatted())").tag(true)
-                }.pickerStyle(.segmented).padding(.horizontal)
+                }.pickerStyle(.segmented)
+                if !showSongs { SelectButton().buttonStyle(.plain).foregroundStyle(look.accent) }
+                }.padding(.horizontal)
                 ForEach(library.shelf.genres(for:query).prefix(2)) { genre in
                     NavigationLink(value:Stop.genre(genre)) {
                         HStack {
@@ -602,7 +643,7 @@ struct AlbumView: View {
                         Label("Up next",systemImage:"list.bullet").font(.footnote.weight(.medium)).lineLimit(1).frame(maxWidth:.infinity).frame(height:20)
                     }.disabled(player.track == nil)
                 }.controlSize(.small).buttonStyle(.bordered)
-                if library.showsMac { KeepButton(songs:album.songs) }
+                if library.showsMac { KeepButton(songs:album.songs) } else { TakeOffButton(songs:album.songs) }
             }.frame(maxWidth:.infinity).padding(.vertical,12).listRowSeparator(.hidden).listRowBackground(Color.clear)
             ForEach(album.songs) { song in SongRow(song:song,songs:album.songs).listRowBackground(Color.clear) }
         }.listStyle(.plain).navigationBarTitleDisplayMode(.inline).skinned()
@@ -635,6 +676,7 @@ struct MoveButton: View {
 
 struct Collections: View {
     @EnvironmentObject private var library: Library
+    @EnvironmentObject private var keeper: Keeper
     @EnvironmentObject private var look: Look
     @State private var adding = false
     @State private var moving = false
@@ -669,7 +711,7 @@ struct Collections: View {
                 NavigationLink { ContinueView() } label: { Label("Continue listening",systemImage:"play.circle") }
                 NavigationLink { MixView(kind:.recent) } label: { Label("Recently played",systemImage:"clock.arrow.circlepath") }
                 NavigationLink { MixView(kind:.most) } label: { Label("Most played",systemImage:"chart.bar.fill") }
-                if library.showsMac { NavigationLink { KeptView() } label: { Label("Kept on this iPhone",systemImage:"arrow.down.circle.fill") } }
+                if library.showsMac || !keeper.isEmpty { NavigationLink { KeptView() } label: { Label("Kept on this iPhone",systemImage:"arrow.down.circle.fill") } }
             }.listRowBackground(look.surface)
             Section {
                 ForEach(library.lists) { list in
