@@ -335,11 +335,25 @@ enum Indexer {
 }
 
 // The first answer wins, whether it comes from the file or from the time limit.
-private final class FirstAnswer: @unchecked Sendable {
+final class FirstAnswer<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var waiting: CheckedContinuation<AlbumTag?, Never>?
-    init(_ waiting: CheckedContinuation<AlbumTag?, Never>) { self.waiting = waiting }
-    func give(_ tag: AlbumTag?) {
+    private var waiting: CheckedContinuation<Value?, Never>?
+    init(_ waiting: CheckedContinuation<Value?, Never>) { self.waiting = waiting }
+    /// What `work` finds, or nil if it takes longer than this.
+    static func within(_ seconds: Double, _ work: @escaping @Sendable () async -> Value?) async -> Value? {
+        await withCheckedContinuation { waiting in
+            let answer = FirstAnswer(waiting)
+            let limit = Task.detached {
+                do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) } catch { return }
+                answer.give(nil)
+            }
+            Task.detached(priority: .utility) {
+                answer.give(await work())
+                limit.cancel()
+            }
+        }
+    }
+    func give(_ tag: Value?) {
         lock.lock()
         let next = waiting
         waiting = nil
@@ -354,18 +368,7 @@ private enum AlbumReader {
         // Music comes first. Reading slows down while a song is playing.
         if Quiet.shared.needed { try? await Task.sleep(nanoseconds: 45_000_000) }
         guard !Task.isCancelled else { return nil }
-        return await withCheckedContinuation { waiting in
-            let answer = FirstAnswer(waiting)
-            let limit = Task.detached {
-                do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
-                answer.give(nil)
-            }
-            Task.detached(priority: .utility) {
-                let tag = await read(track, root: root)
-                answer.give(tag)
-                limit.cancel()
-            }
-        }
+        return await FirstAnswer.within(20) { await read(track, root: root) }
     }
 
     private static func read(_ track: Track, root: MusicFolder) async -> AlbumTag? {
@@ -529,16 +532,67 @@ final class Library: ObservableObject {
     private var albumTicket = UUID()
     @Published private(set) var shelf = Shelf()
     private var arranging = UUID()
+    private var arranged = false
+
+    // MARK: Covers
+
+    /// Whether every cover is read after the album tags, instead of as each one comes on screen.
+    @Published private(set) var gathersCovers = UserDefaults.standard.bool(forKey: "gathersCovers")
+    /// Covers looked for so far, while they're being gathered.
+    @Published private(set) var coversDone: (done: Int, of: Int)?
+    @Published private(set) var coversReady = false
+    private var coverWork: Task<Void, Never>?
+
+    func setGathersCovers(_ on: Bool) {
+        gathersCovers = on
+        defaults.set(on, forKey: "gathersCovers")
+        defaults.removeObject(forKey: "coversFor")
+        stopCovers()
+        gatherCovers()
+    }
+    private func stopCovers() {
+        coverWork?.cancel()
+        coverWork = nil
+        coversDone = nil
+        coversReady = false
+    }
+    /// Waits for the album tags, because they decide which albums there are.
+    private func gatherCovers() {
+        guard gathersCovers, arranged, !scanning, albumWork == nil, coverWork == nil, !coversReady,
+              let root, let date, !root.mac else { return }
+        let albums = shelf.albums
+        guard !albums.isEmpty else { return }
+        // Nothing has changed since they were all gathered.
+        let state = root.parts.map { "\($0.folder.key)|\($0.date.timeIntervalSince1970)" }.joined(separator: ",") + "|\(useTitles)|\(albums.count)"
+        if defaults.string(forKey: "coversFor") == state { coversReady = true; return }
+        coversDone = (0, albums.count)
+        coverWork = Task(priority: .utility) {
+            for (n, album) in albums.enumerated() {
+                // Music comes first, as with the tags.
+                if Quiet.shared.needed { try? await Task.sleep(nanoseconds: 120_000_000) }
+                guard !Task.isCancelled else { return }
+                await Artwork.shared.prepare(album.songs, root: root, stamp: date, preferEmbedded: album.preferEmbedded)
+                guard !Task.isCancelled else { return }
+                if (n + 1) % 10 == 0 { coversDone = (n + 1, albums.count) }
+            }
+            defaults.set(state, forKey: "coversFor")
+            coversDone = nil
+            coverWork = nil
+            coversReady = true
+        }
+    }
 
     /// Sorts the albums, artists and letters away from the screen, then shows them together.
     private func arrange() {
         let ticket = UUID()
         arranging = ticket
+        arranged = false
+        stopCovers()
         let albums = titles?.albums ?? catalogue.albums
         let tags = titles?.byPath
         Task {
             let next = await Task.detached(priority: .userInitiated) { Shelf(albums: albums, tags: tags) }.value
-            if arranging == ticket { shelf = next }
+            if arranging == ticket { shelf = next; arranged = true; gatherCovers() }
         }
     }
 
@@ -553,6 +607,7 @@ final class Library: ObservableObject {
     }
 
     private func cancelAlbums() {
+        stopCovers()
         albumTicket = UUID()
         albumWork?.cancel()
         albumWork = nil
@@ -566,7 +621,7 @@ final class Library: ObservableObject {
         cancelAlbums()
         readAlbums(refresh: true)
     }
-    func stopRefresh() { cancelAlbums() }
+    func stopRefresh() { cancelAlbums(); gatherCovers() }
     /// Looks for genres in songs that were read before Mizzle kept them. If it's interrupted, it carries on next time.
     func findGenres() {
         guard useTitles, root != nil, !showsMac, !scanning else { return }
@@ -592,7 +647,7 @@ final class Library: ObservableObject {
         }
         albumWork = Task {
             defer {
-                if ticket == albumTicket { titleProgress = nil; albumWork = nil; refreshing = false }
+                if ticket == albumTicket { titleProgress = nil; albumWork = nil; refreshing = false; gatherCovers() }
             }
             do {
                 let (result, saved) = try await withTaskCancellationHandler(operation: {
@@ -882,6 +937,7 @@ final class Library: ObservableObject {
         problem = nil
         tagsSaved = false
         useTitles = true
+        gathersCovers = false
         if let name = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: name) }
         Store.tidy(keeping: [])
         try? FileManager.default.removeItem(at: MacShelf.file)
@@ -897,6 +953,7 @@ final class Library: ObservableObject {
     func cancel() {
         stopScan()
         readAlbums()
+        gatherCovers()
     }
     private func stopScan() {
         operation = UUID()
@@ -993,6 +1050,7 @@ final class Library: ObservableObject {
                 work = nil
                 if !(error is CancellationError) { problem = error.localizedDescription }
                 readAlbums()
+                gatherCovers()
             }
         }
     }

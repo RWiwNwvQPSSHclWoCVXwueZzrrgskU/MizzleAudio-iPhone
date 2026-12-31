@@ -336,6 +336,7 @@ struct Browser: View {
                     Text("Tracks").tag(3)
                 }.pickerStyle(.segmented)
                 if mode == 0 || mode == 2 { SelectButton().buttonStyle(.plain).foregroundStyle(look.accent) }
+                fill
                 }.padding(.horizontal)
             } else if !searching {
                 HStack(spacing:8) {
@@ -344,6 +345,7 @@ struct Browser: View {
                     Text("Songs · \(results.count.formatted())").tag(true)
                 }.pickerStyle(.segmented)
                 if !showSongs { SelectButton().buttonStyle(.plain).foregroundStyle(look.accent) }
+                fill
                 }.padding(.horizontal)
                 ForEach(library.shelf.genres(for:query).prefix(2)) { genre in
                     NavigationLink(value:Stop.genre(genre)) {
@@ -415,6 +417,15 @@ struct Browser: View {
         }
         .padding(.horizontal)
         .animation(.easeInOut(duration:0.2),value:typing)
+    }
+    /// Beside the player on an open iPhone Duo. The player has a button for this too, but this is where the albums are.
+    @ViewBuilder private var fill: some View {
+        if stage.wide && stage.spread.shown(hasSong:player.track != nil || link.onMac) == .split {
+            Button { typing = false; stage.show(.albums) } label: {
+                Image(systemName:"arrow.up.left.and.arrow.down.right").font(.body.weight(.semibold)).foregroundStyle(look.accent)
+                    .frame(width:40,height:32).background(look.surface,in:Capsule()).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Fill the screen with albums")
+        }
     }
     private func key(_ name: String, _ symbol: String, _ act: @escaping () -> Void) -> some View {
         let lit = pressed == name

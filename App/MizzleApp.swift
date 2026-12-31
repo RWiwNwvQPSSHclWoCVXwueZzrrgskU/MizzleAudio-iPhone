@@ -350,6 +350,26 @@ struct AlbumProgress: View {
     }
 }
 
+/// In Settings, for the music on this iPhone.
+struct CoverOption: View {
+    @EnvironmentObject private var library: Library
+    var body: some View {
+        Toggle("Gather all covers", isOn: Binding(get: { library.gathersCovers }, set: { library.setGathersCovers($0) }))
+        if let covers = library.coversDone {
+            ProgressView(value: Double(covers.done), total: Double(max(covers.of, 1))) {
+                Text("Gathering covers · \(covers.done.formatted()) of \(covers.of.formatted())")
+                    .font(.caption.monospacedDigit())
+            }
+        } else if library.coversReady {
+            LabeledContent("Album covers", value: "Ready")
+        } else if library.gathersCovers && library.titleProgress != nil {
+            Text("Covers come after the album tags.").font(.footnote).foregroundStyle(.secondary)
+        }
+        Text("Covers normally appear as you scroll. Turn this on to have them all ready first, which helps with a big collection or a USB drive. Keep Mizzle open while it gathers them. It goes more slowly while music plays.")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
 struct Options: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
@@ -419,7 +439,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Only albums kept from your Mac are deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.12.0")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.12.5")
             }
     }
     @ViewBuilder private var folderSections: some View {
@@ -515,6 +535,7 @@ struct Options: View {
                             Text("You only need this if albums look wrong. Rescan music folders already picks up new and changed songs.")
                         }
                 }
+                if !library.showsMac { CoverOption() }
                 if let index = library.titles {
                     if index.missingTitle > 0 && !library.showsMac {
                         NavigationLink { ProblemFiles(kind: .untitled) } label: {

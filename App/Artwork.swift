@@ -56,7 +56,8 @@ actor Artwork {
     private func release() {
         if waiters.isEmpty { inflight -= 1 } else { waiters.removeFirst().resume() }
     }
-    private func thumbnail(_ data: Data, edge: Int) -> UIImage? {
+    private func thumbnail(_ data: Data, edge: Int) -> UIImage? { Self.thumbnail(data, edge: edge) }
+    private static func thumbnail(_ data: Data, edge: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString:Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways:true,
@@ -100,27 +101,42 @@ actor Artwork {
         }
         return nil
     }
-    /// The cover kept inside a song's own file.
+    /// The cover kept inside a song's own file. A damaged file can hang, so it only gets so long.
     private func inside(_ file: URL, edge: Int) async -> UIImage? {
+        await FirstAnswer.within(20) { await Self.picture(file, edge: edge) }
+    }
+    private static func picture(_ file: URL, edge: Int) async -> UIImage? {
         guard let meta = try? await AVURLAsset(url: file).load(.commonMetadata) else { return nil }
         for item in meta where item.commonKey == .commonKeyArtwork {
             if let data = try? await item.load(.dataValue), let image = thumbnail(data, edge: edge) { return image }
         }
         return nil
     }
+    private func token(_ first: Track, root: MusicRoot, stamp: Date, edge: Int, preferEmbedded: Bool) -> String {
+        let part = root.part(of: first)
+        return "\(part?.folder.key ?? root.key)|\((part?.date ?? stamp).timeIntervalSince1970)|\(first.revision)|\(edge)" + (preferEmbedded ? "|tag" : "")
+    }
+    private func saved(_ token: String) -> URL {
+        cache.appendingPathComponent(SHA256.hash(data: Data(token.utf8)).map { String(format:"%02x",$0) }.joined() + ".jpg")
+    }
+    /// Saves an album's cover for later, unless that's been done.
+    func prepare(_ tracks: [Track], root: MusicRoot, stamp: Date, preferEmbedded: Bool) async {
+        guard let first = tracks.first else { return }
+        let token = self.token(first, root: root, stamp: stamp, edge: 360, preferEmbedded: preferEmbedded)
+        if absent.contains(token) || FileManager.default.fileExists(atPath: saved(token).path) { return }
+        _ = await load(tracks, root: root, stamp: stamp, preferEmbedded: preferEmbedded)
+    }
     func load(_ tracks: [Track], root: MusicRoot, stamp: Date, large: Bool = false, preferEmbedded: Bool = false) async -> UIImage? {
         guard let first = tracks.first else { return nil }
         let edge = large ? 900 : 360
-        let part = root.part(of: first)
-        let token = "\(part?.folder.key ?? root.key)|\((part?.date ?? stamp).timeIntervalSince1970)|\(first.revision)|\(edge)" + (preferEmbedded ? "|tag" : "")
+        let token = self.token(first, root: root, stamp: stamp, edge: edge, preferEmbedded: preferEmbedded)
         if let image = memory.object(forKey: token as NSString) { return image }
         if absent.contains(token) || Task.isCancelled { return nil }
         await acquire()
         defer { release() }
         guard !Task.isCancelled else { return nil }
         if let hit = memory.object(forKey: token as NSString) { return hit }
-        let key = SHA256.hash(data: Data(token.utf8)).map { String(format:"%02x",$0) }.joined()
-        let file = cache.appendingPathComponent(key + ".jpg")
+        let file = saved(token)
         let image: UIImage?
         if let data = try? Data(contentsOf: file), let cached = thumbnail(data, edge: edge) {
             image = cached
