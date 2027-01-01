@@ -543,6 +543,7 @@ struct Lineup: Sendable {
     private(set) var shuffled = false
     /// The playlist this came from. Changes to it carry through to what's still to play.
     var list: UUID?
+    var timed = false
 
     init() {}
     init(_ songs: [Track], start: Track?, shuffle: Bool) {
@@ -632,6 +633,7 @@ struct Lineup: Sendable {
         var queue: [String]
         var original: [String]?
         var list: UUID?
+        var timed: Bool? = nil
     }
     struct Place: Codable, Sendable {
         var key: String
@@ -640,7 +642,7 @@ struct Lineup: Sendable {
         var seconds: Double
         var duration: Double
     }
-    var saved: Saved { Saved(queue: queue.map(\.path), original: shuffled ? original.map(\.path) : nil, list: list) }
+    var saved: Saved { Saved(queue: queue.map(\.path), original: shuffled ? original.map(\.path) : nil, list: list, timed: timed ? true : nil) }
 
     /// Rebuilds the queue from what was saved, leaving out songs that have gone. nil when the song itself has.
     init?(_ saved: Saved, place: Place, songs: [String: Track]) {
@@ -653,6 +655,7 @@ struct Lineup: Sendable {
         queue = saved.queue.compactMap { songs[$0] }
         shuffled = saved.original != nil
         list = saved.list
+        timed = saved.timed == true
         original = saved.original?.compactMap { songs[$0] } ?? queue
     }
 }
@@ -927,7 +930,20 @@ final class Fader: @unchecked Sendable {
     }
 }
 
+/// Whether the song the Mac says it is playing is this one. The Mac sends its title and album, not where it is.
+enum OnNow {
+    static func same(_ title: String, _ album: String, name: String?, file: String, in tagged: String?) -> Bool {
+        guard !title.isEmpty else { return false }
+        if let tagged, !tagged.isEmpty, !album.isEmpty, tagged.caseInsensitiveCompare(album) != .orderedSame { return false }
+        if let name, !name.isEmpty { return name == title }
+        // Without the title from its tags, go by the file's name after its track number, such as "02 - " or "2-01 ".
+        let bare = file.replacingOccurrences(of: "^[0-9]{1,3}([-.][0-9]{1,3})?[ ._-]+", with: "", options: .regularExpression)
+        return file.caseInsensitiveCompare(title) == .orderedSame || bare.caseInsensitiveCompare(title) == .orderedSame
+    }
+}
+
 struct Mix: Identifiable, Codable, Sendable {
+    var timed: Bool? = nil
     var id = UUID()
     var name: String
     var paths: [String] = []

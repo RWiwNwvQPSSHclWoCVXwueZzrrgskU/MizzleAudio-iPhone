@@ -1,13 +1,60 @@
 import SwiftUI
 
 /// This iPhone or the Mac. Shown once they have been paired.
+struct TransferButtons: View {
+    @EnvironmentObject private var link: MacLink
+    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var library: Library
+
+    var body: some View {
+        Group {
+            Button("Bring it to this iPhone") { link.transfer(fromMac: true, player: player, library: library) }
+            Button("Send it to the Mac") { link.transfer(fromMac: false, player: player, library: library) }
+                .disabled(player.track == nil || player.loading)
+        }.disabled(link.transferring)
+    }
+}
+
+/// The same switch for the line with the back button. iOS makes its own one bigger there, so this is drawn to match
+/// the one on the player: as thin, with the same size of text.
+struct ThinSwitch: View {
+    @Binding var onMac: Bool
+    @Environment(\.colorScheme) private var scheme
+    private let half: CGFloat = 116, tall: CGFloat = 31
+    var body: some View {
+        HStack(spacing:0) {
+            side("This iPhone",false)
+            side("Mac",true)
+        }
+        .background(alignment:onMac ? .trailing : .leading) {
+            Capsule().fill(Color.white.opacity(scheme == .dark ? 0.3 : 0.9)).frame(width:half - 4,height:tall - 4).padding(2)
+        }
+        .background(Color.primary.opacity(0.1),in:Capsule())
+        .background(.ultraThinMaterial,in:Capsule())
+        .fixedSize()
+        .animation(.easeInOut(duration:0.2),value:onMac)
+    }
+    private func side(_ name: String, _ mac: Bool) -> some View {
+        Text(name).font(.system(size:13,weight:.medium)).foregroundStyle(Color.primary).lineLimit(1)
+            .frame(width:half,height:tall).contentShape(Rectangle())
+            .onTapGesture { onMac = mac }
+            .accessibilityAddTraits(onMac == mac ? [.isButton,.isSelected] : .isButton)
+    }
+}
+
 struct PlayingOn: View {
     @EnvironmentObject private var link: MacLink
     var body: some View {
+        HStack(spacing: 8) {
         Picker("Playing on", selection:$link.onMac) {
             Text("This iPhone").tag(false)
             Text(link.mac?.name ?? "Mac").tag(true)
         }.pickerStyle(.segmented)
+        Menu { TransferButtons() } label: {
+            if link.transferring { ProgressView() }
+            else { Image(systemName: "arrow.left.arrow.right.circle").font(.title2).frame(width: 38, height: 38) }
+        }.accessibilityLabel("Continue on another device")
+        }.disabled(link.transferring)
     }
 }
 
@@ -149,6 +196,8 @@ struct MacSection: View {
                 }
                 if link.wantsShelf && (!library.showsMac || link.shelfProgress != nil) { ShelfStatus() }
                 Button("Open the remote") { link.onMac = true; stage.wantsPlayer = true }
+                TransferButtons()
+                if link.transferring { ProgressView("Preparing playback…") }
                 NavigationLink { LinkHistory() } label: { Text("Connection history") }
                 Button("Forget this Mac",role:.destructive) { confirm = true }
                     .confirmationDialog("Forget \(mac.name)?",isPresented:$confirm,titleVisibility:.visible) {

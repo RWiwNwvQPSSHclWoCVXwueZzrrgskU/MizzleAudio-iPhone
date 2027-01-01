@@ -153,7 +153,7 @@ struct Home: View {
             }
             library.start()
         }
-        .onChange(of: phase) { _, next in if next != .active { player.savePlace() } else { library.reconnect() } }
+        .onChange(of: phase) { _, next in if next != .active { player.savePlace(); PlayLog.rewindLog.flush() } else { library.reconnect() } }
         .modifier(WithMac(showing: !full))
         .onChange(of: stage.wantsPlayer) { _, wanted in
             guard wanted else { return }
@@ -216,8 +216,9 @@ private struct WithMac: ViewModifier {
                 keeper.moved = { [weak library] in library?.keptChanged() }
                 library.keptChanged()
                 link.wake(true)
-                player.elsewhere = { [weak link] how, songs, root, place, here in
-                    link?.take(how, songs, from: root, at: place, here: here) ?? false
+                player.timedList = { [weak library] id in library?.lists.first(where: { $0.id == id })?.timed == true }
+                player.elsewhere = { [weak link] how, songs, root, place, timed, here in
+                    link?.take(how, songs, from: root, at: place, timed: timed, here: here) ?? false
                 }
             }
             .onChange(of: phase) { _, next in
@@ -371,6 +372,14 @@ struct CoverOption: View {
 }
 
 struct Options: View {
+    private var installedVersion: String {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        guard let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty else { return version }
+        return "\(version) (\(build))"
+    }
+
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var look: Look
@@ -439,7 +448,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Only albums kept from your Mac are deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.12.6")
+                LabeledContent("Mizzle Audio for iPhone", value: installedVersion)
             }
     }
     @ViewBuilder private var folderSections: some View {

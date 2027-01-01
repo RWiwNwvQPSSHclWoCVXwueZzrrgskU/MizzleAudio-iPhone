@@ -302,6 +302,7 @@ struct EmptyLibrary: View {
 }
 
 struct Browser: View {
+    @State private var listeningTool: LibraryTool?
     @Binding var picker: Bool
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var stage: Stage
@@ -336,6 +337,12 @@ struct Browser: View {
                     Text("Tracks").tag(3)
                 }.pickerStyle(.segmented)
                 if mode == 0 || mode == 2 { SelectButton().buttonStyle(.plain).foregroundStyle(look.accent) }
+                Menu {
+                    Button("Music Library Statistics") { listeningTool = .statistics }
+                    Button("Time-based playback") { listeningTool = .timed }
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.title3).frame(width: 32, height: 36)
+                }.accessibilityLabel("Library tools")
                 fill
                 }.padding(.horizontal)
             } else if !searching {
@@ -367,6 +374,7 @@ struct Browser: View {
         .padding(.top,6)
         // The search line takes the place of the bar at the top, so the space goes to the albums.
         .navigationTitle("Library")
+        .sheet(item: $listeningTool) { tool in ListeningTools(tool: tool) }
         .toolbar(.hidden,for:.navigationBar)
         .skinned()
         .task(id: SearchKey(text: query, grouped: library.shelf.titled, albums: library.shelf.albums.count)) {
@@ -569,6 +577,23 @@ struct PlaylistPicker: View {
     }
 }
 
+/// The wave beside the song that's on, here or on the Mac. A view of its own, so news from the Mac doesn't redraw the rows.
+struct SongMark: View {
+    let song: Track
+    @EnvironmentObject private var link: MacLink
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var look: Look
+    private var on: Bool {
+        guard link.onMac else { return player.track?.id == song.id }
+        return OnNow.same(link.state.title, link.state.album, name: library.root?.names[song.path]?.title,
+                          file: song.title, in: library.titles?.byPath[song.path]?.title)
+    }
+    var body: some View {
+        Image(systemName:on ? "waveform" : "music.note").foregroundStyle(on ? look.accent : Color.secondary).frame(width:20)
+    }
+}
+
 struct SongRow: View {
     @EnvironmentObject private var stage: Stage
     let song: Track
@@ -589,8 +614,7 @@ struct SongRow: View {
         HStack {
             Button { player.play(songs,start:song,root:library.root,stamp:library.date,list:list) } label: {
                 HStack(spacing:12) {
-                    Image(systemName: player.track?.id == song.id ? "waveform" : "music.note")
-                        .foregroundStyle(player.track?.id == song.id ? look.accent : Color.secondary).frame(width:20)
+                    SongMark(song:song)
                     VStack(alignment:.leading,spacing:4) {
                         Text(song.title).font(.body).lineLimit(2).multilineTextAlignment(.leading)
                         Text("\(albumName)  ·  \(song.format)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -627,6 +651,7 @@ struct TrackList: View {
 
 struct AlbumView: View {
     let album: Album
+    @EnvironmentObject private var link: MacLink
     @EnvironmentObject private var stage: Stage
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var player: Player
@@ -655,9 +680,23 @@ struct AlbumView: View {
                     }.disabled(player.track == nil)
                 }.controlSize(.small).buttonStyle(.bordered)
                 if library.showsMac { KeepButton(songs:album.songs) } else { TakeOffButton(songs:album.songs) }
-            }.frame(maxWidth:.infinity).padding(.vertical,12).listRowSeparator(.hidden).listRowBackground(Color.clear)
+            }.frame(maxWidth:.infinity).padding(.bottom,12).listRowSeparator(.hidden).listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top:0,leading:16,bottom:11,trailing:16))
             ForEach(album.songs) { song in SongRow(song:song,songs:album.songs).listRowBackground(Color.clear) }
         }.listStyle(.plain).navigationBarTitleDisplayMode(.inline).skinned()
+        // On the line with the back button. An open iPhone Duo has the player beside the album, with the same switch.
+        .toolbar {
+            if link.mac != nil && !stage.wide {
+                ToolbarItem(placement:.principal) {
+                    ThinSwitch(onMac:$link.onMac).disabled(link.transferring)
+                }
+                ToolbarItem(placement:.topBarTrailing) {
+                    Menu { TransferButtons().environmentObject(link).environmentObject(player).environmentObject(library) } label: {
+                        if link.transferring { ProgressView() } else { Image(systemName:"arrow.left.arrow.right") }
+                    }.accessibilityLabel("Continue on another device").disabled(link.transferring)
+                }
+            }
+        }
         .sheet(isPresented:$upNext) { QueueView() }
         .task(id:album.songs.map(\.revision)) {
             guard let root = library.root else { return }

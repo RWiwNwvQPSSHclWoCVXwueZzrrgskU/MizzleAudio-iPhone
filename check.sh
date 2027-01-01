@@ -8,6 +8,7 @@ fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/mizzle-iphone.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 plutil -lint App/Info.plist
+bash check-listening.sh
 plutil -lint MizzleAudio.xcodeproj/project.pbxproj
 xcrun --sdk macosx swiftc -swift-version 5 App/Core.swift Checks/main.swift -o "$work/catalogue"
 "$work/catalogue"

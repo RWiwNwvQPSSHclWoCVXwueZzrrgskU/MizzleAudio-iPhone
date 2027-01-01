@@ -308,7 +308,10 @@ final class Player: NSObject, ObservableObject {
     var index: Int { lineup.index }
     var shuffled: Bool { lineup.shuffled }
     @Published private(set) var playing = false {
-        didSet { Quiet.shared.needed = playing || loading }
+        didSet {
+            Quiet.shared.needed = playing || loading
+            if oldValue && !playing { PlayLog.rewindLog.flush() }
+        }
     }
     @Published private(set) var loading = false {
         didSet { Quiet.shared.needed = playing || loading }
@@ -435,23 +438,50 @@ final class Player: NSObject, ObservableObject {
     }
 
     /// Set while there is a Mac that music may go to instead. Says whether it took the songs.
-    var elsewhere: ((RemoteChoice.How, [Track], MusicRoot, Double?, @escaping @MainActor () -> Void) -> Bool)?
+    var elsewhere: ((RemoteChoice.How, [Track], MusicRoot, Double?, Bool, @escaping @MainActor () -> Void) -> Bool)?
 
-    func play(_ songs: [Track], start: Track? = nil, root: MusicRoot?, stamp: Date?, shuffle: Bool = false, list: UUID? = nil) {
+    var sendingSong: RemoteSong? {
+        guard let track, let root, !loading else { return nil }
+        return root.sending(track)
+    }
+
+    func prepareTransfer(_ track: Track, root: MusicRoot) async throws -> Double {
+        let file = try await openSong(track, root)
+        return Double(file.length) / file.processingFormat.sampleRate
+    }
+
+    func receiveTransfer(_ song: Track, root: MusicRoot, stamp: Date?, seconds: Double) {
+        if playing || loading { pause() }
+        self.root = root
+        self.stamp = stamp ?? Date()
+        lineup = Lineup([song], start: nil, shuffle: false)
+        lineup.timed = true
+        saveQueue()
+        show(0)
+        start(at: seconds)
+    }
+
+    var timedList: (UUID) -> Bool = { _ in false }
+    private var effectiveRepeat: RepeatMode { lineup.timed ? .off : repeatMode }
+    private func resumePoint(_ track: Track) -> Double? { lineup.timed ? nil : spots.start(track.path) }
+
+    func play(_ songs: [Track], start: Track? = nil, root: MusicRoot?, stamp: Date?, shuffle: Bool = false, list: UUID? = nil, timed: Bool = false) {
         guard let root, !songs.isEmpty else { return }
+        let bounded = timed || list.map(timedList) == true
         if let elsewhere {
             // The Mac gets them from the chosen song on, in the order they'd play here.
             let order = Lineup(songs, start: start, shuffle: shuffle)
             let rest = Array(order.queue.dropFirst(order.index))
             let place = rest.first.flatMap { song in Self.savedSpots(root.key).at[song.path]?.seconds }
-            if elsewhere(.now, rest, root, rest.count == 1 ? place : nil, { [weak self] in
-                self?.play(songs, start: start, root: root, stamp: stamp, shuffle: shuffle, list: list)
+            if elsewhere(.now, rest, root, rest.count == 1 ? place : nil, bounded, { [weak self] in
+                self?.play(songs, start: start, root: root, stamp: stamp, shuffle: shuffle, list: list, timed: bounded)
             }) { return }
         }
         self.root = root
         self.stamp = stamp ?? Date()
         lineup = Lineup(songs, start: start, shuffle: shuffle)
         lineup.list = list
+        lineup.timed = bounded
         saveQueue()
         select(lineup.index)
     }
@@ -461,13 +491,13 @@ final class Player: NSObject, ObservableObject {
         queueChanged()
     }
     func playNext(_ songs: [Track], root: MusicRoot?, stamp: Date?) {
-        if let root, let elsewhere, !songs.isEmpty, elsewhere(.next, songs, root, nil, { [weak self] in self?.playNext(songs, root: root, stamp: stamp) }) { return }
+        if let root, let elsewhere, !songs.isEmpty, elsewhere(.next, songs, root, nil, false, { [weak self] in self?.playNext(songs, root: root, stamp: stamp) }) { return }
         guard track != nil else { play(songs, root: root, stamp: stamp); return }
         lineup.playNext(songs)
         queueChanged()
     }
     func addToEnd(_ songs: [Track], root: MusicRoot?, stamp: Date?) {
-        if let root, let elsewhere, !songs.isEmpty, elsewhere(.end, songs, root, nil, { [weak self] in self?.addToEnd(songs, root: root, stamp: stamp) }) { return }
+        if let root, let elsewhere, !songs.isEmpty, elsewhere(.end, songs, root, nil, false, { [weak self] in self?.addToEnd(songs, root: root, stamp: stamp) }) { return }
         guard track != nil else { play(songs, root: root, stamp: stamp); return }
         lineup.append(songs)
         queueChanged()
@@ -496,7 +526,7 @@ final class Player: NSObject, ObservableObject {
     func select(_ position: Int) {
         guard root != nil, queue.indices.contains(position) else { return }
         show(position)
-        continued = spots.start(queue[position].path)
+        continued = resumePoint(queue[position])
         start(at: continued ?? 0)
     }
     func fromStart() { seek(0) }
@@ -504,6 +534,7 @@ final class Player: NSObject, ObservableObject {
     private func show(_ position: Int) {
         guard let root, queue.indices.contains(position) else { return }
         let current = queue[position]
+        PlayLog.rewindLog.flush()
         noteSpot()
         continued = nil
         listened = 0
@@ -602,9 +633,9 @@ final class Player: NSObject, ObservableObject {
     /// The song that should follow without a gap, if any.
     private var upcoming: Track? {
         guard noGap, !sleepAfterSong,
-              let next = repeatMode.index(after: index, count: queue.count, natural: true) else { return nil }
+              let next = effectiveRepeat.index(after: index, count: queue.count, natural: true) else { return nil }
         // A long set that carries on partway through, or a song that fades in, can't be joined on here.
-        guard blending == nil, spots.start(queue[next].path) == nil else { return nil }
+        guard blending == nil, resumePoint(queue[next]) == nil else { return nil }
         return queue[next]
     }
 
@@ -612,8 +643,8 @@ final class Player: NSObject, ObservableObject {
 
     /// The song that should fade in over the end of this one, if any.
     private var blending: Track? {
-        guard Blend.fits(duration, crossfade), !blendFailed, !sleepAfterSong, repeatMode != .one, let track,
-              let next = repeatMode.index(after: index, count: queue.count, natural: true), next != index,
+        guard Blend.fits(duration, crossfade), !blendFailed, !sleepAfterSong, effectiveRepeat != .one, let track,
+              let next = effectiveRepeat.index(after: index, count: queue.count, natural: true), next != index,
               Blend.suits(track, queue[next], shuffled: shuffled, noGap: noGap) else { return nil }
         return queue[next]
     }
@@ -639,8 +670,8 @@ final class Player: NSObject, ObservableObject {
     /// Both songs play for a few seconds, one fading out as the other fades in.
     private func blend(_ next: Ready) {
         guard let old = graph, blending?.id == next.track.id,
-              let position = repeatMode.index(after: index, count: queue.count, natural: true) else { forgetBlend(); return }
-        let from = spots.start(next.track.path)
+              let position = effectiveRepeat.index(after: index, count: queue.count, natural: true) else { forgetBlend(); return }
+        let from = resumePoint(next.track)
         // Less than the full fade when the bar was dragged close to the end.
         let fade = min(crossfade, max(1, duration - clock.seconds))
         guard let new = try? Graph(next.file, seconds: from ?? 0, sound: heard, midnight: midnight) else {
@@ -701,7 +732,7 @@ final class Player: NSObject, ObservableObject {
     }
     private func finished(_ ticket: Int) {
         guard generation == ticket, playing else { return }
-        if let staged, let next = repeatMode.index(after: index, count: queue.count, natural: true) {
+        if let staged, let next = effectiveRepeat.index(after: index, count: queue.count, natural: true) {
             self.staged = nil
             stageFailed = false
             graph?.moveOn()
@@ -715,7 +746,7 @@ final class Player: NSObject, ObservableObject {
         if sleepAfterSong {
             // Stop here, with the next song ready for tomorrow.
             sleepAfterSong = false
-            let next = repeatMode.index(after: index, count: queue.count, natural: true)
+            let next = effectiveRepeat.index(after: index, count: queue.count, natural: true)
             pause()
             show(next ?? index)
             savePlace()
@@ -863,10 +894,10 @@ final class Player: NSObject, ObservableObject {
     private var ahead: (id: String, work: Task<Void,Never>)?
     /// Brings the next song over from the Mac while this one plays, so there's no wait between them.
     private func fetchAhead() {
-        guard let root, root.mac, let next = repeatMode.index(after: index, count: queue.count, natural: true), next != index else { return }
+        guard let root, root.mac, let next = effectiveRepeat.index(after: index, count: queue.count, natural: true), next != index else { return }
         // Two songs, so a short loss of the Mac isn't heard. Only one when they're long.
         var songs = [queue[next]]
-        if let then = repeatMode.index(after: next, count: queue.count, natural: true), then != index, then != next,
+        if let then = effectiveRepeat.index(after: next, count: queue.count, natural: true), then != index, then != next,
            songs[0].bytes + queue[then].bytes < 400_000_000 { songs.append(queue[then]) }
         let id = songs.map(\.id).joined(separator: "|")
         guard ahead?.id != id else { return }
@@ -887,12 +918,20 @@ final class Player: NSObject, ObservableObject {
             pause()
             return
         }
+        let rewindOn = UserDefaults.standard.bool(forKey: RewindRecorder.enabledKey)
         if let seconds = graph.time(), seconds.isFinite {
+            if rewindOn, let track, let root {
+                PlayLog.rewindLog.sample(track.path, position: seconds, key: root.key)
+            } else { PlayLog.rewindLog.flush() }
             let step = seconds - clock.seconds
             if step > 0, step < 2 { listened += step }
             clock.seconds = min(seconds,duration)
         }
-        if !counted, duration > 0, listened >= min(30,duration/2), let track { counted = true; played?(track) }
+        if !counted, duration > 0, listened >= min(30,duration/2), let track {
+            counted = true
+            if rewindOn, let root { PlayLog.rewindLog.count(track.path, key: root.key) }
+            played?(track)
+        }
         let left = duration - clock.seconds
         if left < 20 + crossfade {
             prepare()
@@ -934,7 +973,7 @@ final class Player: NSObject, ObservableObject {
         else { select(index-1) }
     }
     func advance(natural: Bool = false) {
-        if let next = repeatMode.index(after:index,count:queue.count,natural:natural) {
+        if let next = effectiveRepeat.index(after:index,count:queue.count,natural:natural) {
             select(next)
         } else if natural {
             pause()

@@ -185,5 +185,19 @@ check(picked.n == 4 && now.state.title == song.title, "Choosing music waits for 
 state.ack = 3
 check(!now.take(state, t0 + 32), "Waits for the last thing asked")
 
+let songForHandoff = RemoteSong(path: "DJ/Live/Set.m4a", folder: "Music", bytes: 123456)
+var continueRequest = RemoteAsk(42, .continueHere, nil)
+continueRequest.recording = songForHandoff
+continueRequest.seconds = 9123.5625
+continueRequest.duration = 28000
+var bounded = RemoteChoice(1, .now, [songForHandoff])
+bounded.timed = true
+for note in [RemoteNote.ask(continueRequest), .ask(RemoteAsk(43, .currentPoint, nil)),
+             .ask(RemoteAsk(44, .claimPoint, "track-token")), .choice(bounded)] {
+    check(try RemoteNote.read(note.data) == note, "Round-trip a transfer or timed request")
+}
+let legacy = try JSONDecoder().decode(RemoteAsk.self, from: Data(#"{"n":123,"what":"list"}"#.utf8))
+check(legacy.kind == .list && legacy.recording == nil, "Existing remote request still works")
+
 print(failed == 0 ? "All remote checks passed." : "\(failed) FAILED")
 exit(failed == 0 ? 0 : 1)

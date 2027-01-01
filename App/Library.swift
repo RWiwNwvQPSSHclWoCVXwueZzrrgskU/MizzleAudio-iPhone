@@ -242,6 +242,7 @@ enum Store {
 /// What's been played. There's no limit on how many songs it covers. It can't be made again, so unlike the index
 /// it's kept where iPhone backups include it.
 enum PlayLog {
+    static let rewindLog = RewindRecorder(folder: folder, queue: queue)
     private static let queue = DispatchQueue(label: "mizzle.plays", qos: .utility)
     static let folder: URL = {
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -935,6 +936,7 @@ final class Library: ObservableObject {
         favourites = []
         lists = []
         plays = Plays()
+        PlayLog.rewindLog.discard()
         PlayLog.clear()
         problem = nil
         tagsSaved = false
@@ -1117,10 +1119,11 @@ final class Library: ObservableObject {
         defaults.set(try? JSONEncoder().encode(lists), forKey: "lists-"+root.key)
     }
     /// Makes a playlist, with songs already in it when it's made from a song.
-    func addList(_ name: String, songs: [Track] = []) {
+    func addList(_ name: String, songs: [Track] = [], timed: Bool = false) {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
         var list = Mix(name: title)
+        list.timed = timed ? true : nil
         list.add(songs.map(\.path))
         lists.append(list)
         if !songs.isEmpty { lastList = list.id }

@@ -107,7 +107,7 @@ final class MacLink: ObservableObject {
     }
     private func follow() {
         guard pairing == .off else { return }
-        if awake && (onMac || wantsShelf || copying) && mac != nil { if phase == .off { look() } } else { rest() }
+        if awake && (onMac || wantsShelf || copying || transferring) && mac != nil { if phase == .off { look() } } else { rest() }
     }
     private func rest() {
         hangUp()
@@ -390,16 +390,99 @@ final class MacLink: ObservableObject {
 
     /// Sends songs to the Mac instead of playing them here. Says false when the player is set to this iPhone.
     /// `here` plays them on this iPhone, in case the Mac can't be reached.
-    func take(_ how: RemoteChoice.How, _ songs: [Track], from root: MusicRoot, at place: Double?, here: @escaping @MainActor () -> Void) -> Bool {
+    func take(_ how: RemoteChoice.How, _ songs: [Track], from root: MusicRoot, at place: Double?, timed: Bool, here: @escaping @MainActor () -> Void) -> Bool {
         guard onMac, mac != nil else { return false }
         guard ready, let line else {
             notice = Notice(title: "Can’t reach \(mac?.name ?? "your Mac")", text: "Check that Mizzle Audio is open on it, and that both are on the same Wi-Fi.", wanted: root.mac ? nil : here)
             return true
         }
         let sending = songs.prefix(Remote.mostSongs).map { root.sending($0) }
-        line.tell(.choice(now.choose(how, sending, at: place)))
+        if timed && songs.count > Remote.mostSongs {
+            notice = Notice(title: "Playlist too long for the remote", text: "Choose up to 500 tracks, or play on your iPhone.", wanted: here)
+            return true
+        }
+        var choice = now.choose(how, sending, at: place)
+        choice.timed = timed ? true : nil
+        line.tell(.choice(choice))
         told = Date()
         return true
+    }
+
+    // MARK: Continue on another device
+    @Published private(set) var transferring = false
+
+    func transfer(fromMac: Bool, player: Player, library: Library) {
+        guard !transferring, let paired = mac else { return }
+        let original = player.track, originalRoot = library.root
+        transferring = true
+        follow()
+        Task { @MainActor in
+            defer { transferring = false; follow() }
+            do {
+                for _ in 0..<80 where !ready {
+                    guard awake, mac == paired else { throw RemoteIssue.closed }
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+                guard ready, mac == paired, original == player.track, originalRoot === library.root else {
+                    throw Refusal(text: "Check the connection and the current song, then try again.")
+                }
+                if fromMac {
+                    guard let root = library.root, let data = try await ask(.currentPoint, nil) else {
+                        throw Refusal(text: "Open a music folder or show the Mac library first.")
+                    }
+                    let point = try JSONDecoder().decode(TransferPoint.self, from: data)
+                    let tracks = library.catalogue.tracks
+                    let found = await Task.detached(priority: .userInitiated) { () -> Track? in
+                        let leaf = (point.path as NSString).lastPathComponent
+                        let possible = tracks.filter { $0.bytes == point.bytes && ($0.path as NSString).lastPathComponent == leaf }
+                        let candidates = possible.map { song -> (path: String, bytes: Int64) in
+                            let item = root.sending(song)
+                            let path = item.folder == RemoteSong.onMac ? item.path : item.folder + "/" + item.path
+                            return (path, item.bytes)
+                        }
+                        return point.match(candidates).map { possible[$0] }
+                    }.value
+                    guard let found else {
+                        throw Refusal(text: "No unique matching track. Show the Mac’s library in Settings and try again.")
+                    }
+                    let length = try await player.prepareTransfer(found, root: root)
+                    guard point.fits(length), library.root === root, player.track == original, awake, mac == paired else {
+                        throw Refusal(text: "The track changed or its length doesn’t match.")
+                    }
+                    guard let data = try await ask(.claimPoint, point.token.uuidString, more: { $0.bytes = point.bytes }) else {
+                        throw RemoteIssue.closed
+                    }
+                    let paused = try JSONDecoder().decode(TransferPoint.self, from: data)
+                    guard paused.token == point.token, paused.path == point.path, paused.bytes == point.bytes,
+                          paused.fits(length), library.root === root, player.track == original, mac == paired else {
+                        throw Refusal(text: "The recording changed or finished. Check playback on your Mac.")
+                    }
+                    onMac = false
+                    player.receiveTransfer(found, root: root, stamp: library.date, seconds: paused.seconds)
+                } else {
+                    guard let song = player.sendingSong, player.duration > 0 else {
+                        throw Refusal(text: "Start a recording on this iPhone first.")
+                    }
+                    let wasPlaying = player.playing
+                    if wasPlaying { player.pause() }
+                    let position = player.clock.seconds, duration = player.duration
+                    do {
+                        let answer = try await ask(.continueHere, nil, more: {
+                            $0.recording = song; $0.seconds = position; $0.duration = duration
+                        })
+                        guard answer == Data([1]) else { throw RemoteIssue.garbled }
+                    } catch {
+                        if wasPlaying, player.track == original, !player.loading, !player.playing,
+                           player.clock.seconds == position, awake { player.resume() }
+                        throw error
+                    }
+                    if player.track == original && !player.playing && !player.loading { onMac = true }
+                }
+            } catch {
+                notice = Notice(title: "Couldn’t continue", text: (error as? Refusal)?.text ??
+                    "Check both apps are updated and connected on the same Wi-Fi, and the recording can be opened.")
+            }
+        }
     }
 
     // MARK: The buttons
