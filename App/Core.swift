@@ -154,6 +154,14 @@ enum AlbumOrder {
         guard let range = name.range(of: pattern, options: .regularExpression) else { return 0 }
         return Int(name[range].filter { $0.isASCII && $0.isNumber }) ?? 0
     }
+    /// 2 for "2-01 Song.m4a" or "2.01 - Song.m4a" when the song is track 1. For a Mac that doesn't send disc numbers.
+    /// nil when the second number isn't the track's, because then it means something else.
+    static func disc(inFile name: String, number: Int) -> Int? {
+        guard number > 0, let range = name.range(of: "^[0-9]{1,2}[-.][0-9]{2,3}(?![0-9])", options: .regularExpression) else { return nil }
+        let parts = name[range].split(whereSeparator: { $0 == "-" || $0 == "." }).compactMap { Int($0) }
+        guard parts.count == 2, parts[0] > 0, parts[1] == number else { return nil }
+        return parts[0]
+    }
 }
 
 /// Every tag read so far, kept between launches. A song is read again only when its size or date changes.

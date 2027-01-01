@@ -154,6 +154,11 @@ check(RemoteShelf([.init(path: "/a/b.mp3", title: "T")], stamp: "").title == ["T
 let withKinds = RemoteShelf([.init(path: "/a/b.mp3", genre: "Folk"), .init(path: "/a/c.mp3")], stamp: "")
 check(withKinds.genres == ["Folk", ""] && withKinds.genre == [0, 1] && withKinds.isSound, "Genres come too")
 var before = withKinds; before.genres = nil; before.genre = nil; check(try JSONDecoder().decode(RemoteShelf.self, from: JSONEncoder().encode(before)).isSound, "And an older Mac's list still works")
+let twoDiscs = [RemoteShelf.Song(path: "/a/1.mp3", number: 1, disc: 1), .init(path: "/a/2.mp3", number: 1, disc: 2)]
+check(try RemoteShelf(twoDiscs, stamp: "").disc == [1, 2] && JSONDecoder().decode(RemoteShelf.self, from: JSONEncoder().encode(RemoteShelf(twoDiscs, stamp: ""))).disc == [1, 2], "Disc numbers come too")
+var noDiscs = RemoteShelf(twoDiscs, stamp: ""); noDiscs.disc = nil; check(try JSONDecoder().decode(RemoteShelf.self, from: JSONEncoder().encode(noDiscs)).isSound, "And a Mac that doesn't send them still works")
+noDiscs.disc = [1]; check(!noDiscs.isSound, "Too few are noticed")
+var turned = twoDiscs; turned[1].disc = 1; check(RemoteShelf.stamp(turned) != RemoteShelf.stamp(twoDiscs), "The stamp changes with a disc")
 var torn = shelfList; torn.album[1] = 99; check(!torn.isSound, "A damaged list is noticed")
 var moved = songs; moved[1].album = "Two"; check(RemoteShelf.stamp(songs) != RemoteShelf.stamp(moved) && RemoteShelf.stamp(songs) == RemoteShelf.stamp(songs), "The stamp changes with a tag")
 let long = Data((0..<700_000).map { UInt8(truncatingIfNeeded: $0) }), cut = RemotePiece.cut(long, for: 8)

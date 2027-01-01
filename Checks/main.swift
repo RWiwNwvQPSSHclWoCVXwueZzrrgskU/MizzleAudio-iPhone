@@ -65,6 +65,8 @@ check(ordered([("X/a.mp3",3,nil),("X/b.mp3",1,nil),("X/c.mp3",10,nil),("X/d.mp3"
 check(ordered([("X/a.mp3",nil,nil),("X/z.mp3",1,nil)]) == ["X/z.mp3","X/a.mp3"], "Songs with no number come last")
 check(ordered([("X/10 a.mp3",nil,nil),("X/2 b.mp3",nil,nil)]) == ["X/2 b.mp3","X/10 a.mp3"], "Fall back to file name order")
 check(ordered([("X/CD 2/a.mp3",1,nil),("X/CD 1/b.mp3",2,nil),("X/CD 1/c.mp3",1,nil)]) == ["X/CD 1/c.mp3","X/CD 1/b.mp3","X/CD 2/a.mp3"], "Disc folders in order")
+check(AlbumOrder.disc(inFile:"2-01 Fix My Brain (SiriusXM Session).m4a",number:1) == 2 && AlbumOrder.disc(inFile:"1.11 - Stars.m4a",number:11) == 1 && AlbumOrder.disc(inFile:"10-02 X.flac",number:2) == 10, "Disc from a file's name")
+check(["01 Song.m4a","01 - Song.m4a","3-04 Song.m4a","2-1999 Song.mp3","24-7 Song.mp3","0-01 Song.mp3","Song 2-01.mp3"].allSatisfy { AlbumOrder.disc(inFile:$0,number:1) == nil } && AlbumOrder.disc(inFile:"2-01 X.m4a",number:0) == nil, "Other names don't say")
 check(ordered([("X/a.mp3",1,2),("X/b.mp3",2,1),("X/c.mp3",1,1)]) == ["X/c.mp3","X/b.mp3","X/a.mp3"], "Disc tags in one folder")
 check(ordered([("P/a.mp3",3,nil),("Q/b.mp3",1,nil),("R/c.mp3",2,nil)]) == ["Q/b.mp3","R/c.mp3","P/a.mp3"], "One album gathered from several folders")
 check(ordered([("P/Hits/b.mp3",1,nil),("Q/Hits/a.mp3",1,nil),("P/Hits/a.mp3",2,nil),("Q/Hits/c.mp3",2,nil)]) == ["P/Hits/b.mp3","P/Hits/a.mp3","Q/Hits/a.mp3","Q/Hits/c.mp3"], "Different albums with one title stay apart")

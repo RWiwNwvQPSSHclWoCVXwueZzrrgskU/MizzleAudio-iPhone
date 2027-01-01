@@ -439,7 +439,7 @@ struct Options: View {
                     }
             } footer: { Text("Takes Mizzle back to how it was when it was first installed. Only albums kept from your Mac are deleted.") }
             Section {
-                LabeledContent("Mizzle Audio for iPhone",value:"0.12.5")
+                LabeledContent("Mizzle Audio for iPhone",value:"0.12.6")
             }
     }
     @ViewBuilder private var folderSections: some View {

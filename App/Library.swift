@@ -173,8 +173,10 @@ struct MacShelf: Sendable {
             guard Track.safe(path), seen.insert(path).inserted else { continue }
             let track = Track(path: path, bytes: max(0, list.bytes[i]), modified: Double(list.modified[i]))
             tracks.append(track)
+            let number = list.number[i], disc = list.disc?[i] ?? 0
             tags[track.revision] = AlbumTag(title: list.albums[list.album[i]], artist: list.artists[list.artist[i]],
-                                            number: list.number[i] > 0 ? list.number[i] : nil,
+                                            number: number > 0 ? number : nil,
+                                            disc: disc > 0 ? disc : AlbumOrder.disc(inFile: list.file[i], number: number),
                                             genre: list.genre.flatMap { which in list.genres.map { $0[which[i]] } })
             func some(_ text: String) -> String? { text.isEmpty ? nil : text }
             names[path] = Tags(title: some(list.title[i]), artist: some(list.artists[list.artist[i]]), album: some(list.albums[list.album[i]]))
