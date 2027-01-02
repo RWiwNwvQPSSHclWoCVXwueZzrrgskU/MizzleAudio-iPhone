@@ -673,6 +673,15 @@ final class Library: ObservableObject {
     @Published private(set) var scanning = false
     @Published private(set) var count = 0
     @Published private(set) var favourites = Set<String>()
+    @Published private(set) var listeningExtras = ListeningExtras()
+    private var extrasKey: String?
+    func storeExtras(_ updated: ListeningExtras, key: String) -> Bool {
+        guard root?.key == key, extrasKey == key, !leaving,
+              let bytes = try? JSONEncoder().encode(updated) else { return false }
+        defaults.set(bytes, forKey: "listeningExtras-" + key)
+        listeningExtras = updated
+        return true
+    }
     @Published private(set) var lists: [Mix] = []
     @Published private(set) var plays = Plays() {
         didSet { mostPlayed = plays.most }
@@ -750,6 +759,8 @@ final class Library: ObservableObject {
         return root?.file(track).path.hasPrefix(KeptFolder.url.path + "/") == true
     }
     private func readLists(_ key: String) {
+        extrasKey = key
+        listeningExtras = decode(ListeningExtras.self, "listeningExtras-" + key) ?? ListeningExtras()
         favourites = Set(defaults.stringArray(forKey: "stars-" + key) ?? [])
         lists = decode([Mix].self, "lists-" + key) ?? []
         plays = PlayLog.load(key)
@@ -937,6 +948,8 @@ final class Library: ObservableObject {
         lists = []
         plays = Plays()
         PlayLog.rewindLog.discard()
+        listeningExtras = ListeningExtras()
+        extrasKey = nil
         PlayLog.clear()
         problem = nil
         tagsSaved = false
@@ -950,6 +963,7 @@ final class Library: ObservableObject {
         Task {
             await Artwork.shared.clear()
             await Lengths.shared.clear()
+            await ListeningScan.shared.clear()
             await MacSongs.shared.clear(all: true)
         }
     }
@@ -1072,6 +1086,10 @@ final class Library: ObservableObject {
             for var list in decode([Mix].self, "lists-" + source.key) ?? [] {
                 list.paths = list.paths.map { Source.path(mark, $0) }
                 lists.append(list)
+            }
+            if let extras = decode(ListeningExtras.self, "listeningExtras-" + source.key) {
+                listeningExtras.bring(extras) { Source.path(mark, $0) }
+                defaults.set(try? JSONEncoder().encode(listeningExtras), forKey: "listeningExtras-" + book.key)
             }
             defaults.set(Array(favourites), forKey: "stars-" + book.key)
             defaults.set(try? JSONEncoder().encode(lists), forKey: "lists-" + book.key)

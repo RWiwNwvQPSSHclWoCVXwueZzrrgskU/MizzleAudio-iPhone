@@ -2,7 +2,7 @@
 
 A music player for your own files. It plays them right where they are on your iPhone, with no account, no ads and no tracking.
 
-Version 1.12.7, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
+Version 1.12.9, for iOS 17 or later. Free and open source. There is a [Mac version](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleAudio) too.
 
 ## What it does
 
@@ -28,6 +28,8 @@ Version 1.12.7, for iOS 17 or later. Free and open source. There is a [Mac versi
   - **Listen on either one:** play it on the Mac, or have the songs sent to the iPhone as they're needed. It works with the screen locked.
   - **Keep on this iPhone:** copy the Mac's albums or playlists to the iPhone, to play anywhere with no Mac or Wi-Fi. They go in **From the Mac**, inside Mizzle's own folder in the Files app, and join the iPhone's own library. Tick several albums with **Select** to keep them all at once. A bar shows how the copying is going and says when it's finished.
   - **Carry on with the same song:** bring it from the Mac to the iPhone, or send it the other way, from the same spot. Both need 1.12.7.
+- **Bookmarks**: save a moment in a long set, name it, and jump back to it.
+- **Smart Playlists**: lists that fill themselves from rules, such as sets over an hour you've never played.
 - **Music Library Statistics**: albums, artists, playing time, space by format and your most played. **Rewind** shows your listening year. It's off until you turn it on, and stays on this iPhone. [More about both](NEW-FEATURES.md).
 - **Time-based playback**: choose how long, and it makes a mix of whole songs that stops after the last one.
 - A sleep timer that fades out, or stops after the current song.

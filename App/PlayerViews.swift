@@ -255,6 +255,11 @@ struct PlayingView: View {
             if player.loading, library.showsMac, let track = player.track, let root = library.root { Fetching(song:root.onMac(track)).padding(.top,4) }
         }.multilineTextAlignment(.center)
         Scrub(clock:player.clock,duration:player.duration,seek:player.seek).id(player.track?.id)
+            .overlay(alignment:.bottom) {
+                if let track = player.track, let key = player.playbackLibraryKey, library.root?.key == key {
+                    bookmarks(track,key).font(.subheadline).offset(y:11)
+                }
+            }
         controls
         HStack {
             Image(systemName:"speaker.fill")
@@ -286,6 +291,22 @@ struct PlayingView: View {
                 }.accessibilityLabel("Toggle favourite")
             }
         }
+    }
+    /// Between the two times, so the rest of the page stays where it was.
+    private func bookmarks(_ track: Track, _ key: String) -> some View {
+        let path = track.path
+        return BookmarkTools(title:player.title,marks:library.listeningExtras.marks(for:path),duration:player.duration,
+            position:{ player.clock.seconds },save:{ mark, remove in
+                guard player.track?.path == path, player.playbackLibraryKey == key else { return false }
+                var updated = library.listeningExtras
+                if remove { updated.remove(mark,for:path) } else { updated.save(mark,for:path) }
+                return library.storeExtras(updated,key:key)
+            },jump:{ mark in
+                guard !link.onMac, player.track?.path == path, player.playbackLibraryKey == key,
+                      library.root?.key == key, mark.fits(player.duration) else { return false }
+                player.seek(mark.seconds)
+                return true
+            }).id(key + "|" + path)
     }
     private var sleepMenu: some View {
         let on = player.sleepAt != nil || player.sleepAfterSong

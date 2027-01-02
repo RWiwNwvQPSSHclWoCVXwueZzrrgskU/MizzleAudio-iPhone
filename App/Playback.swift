@@ -377,6 +377,7 @@ final class Player: NSObject, ObservableObject {
     private var outputs: [String: OutputSound] = [:]
     private var switching = false
     let clock = PlayClock()
+    var playbackLibraryKey: String? { root?.key }
     private var root: MusicRoot? {
         didSet {
             guard let root, root.key != oldValue?.key else { return }

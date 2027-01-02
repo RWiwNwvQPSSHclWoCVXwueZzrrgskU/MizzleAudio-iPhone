@@ -303,6 +303,7 @@ struct EmptyLibrary: View {
 
 struct Browser: View {
     @State private var listeningTool: LibraryTool?
+    @State private var smartOpen = false
     @Binding var picker: Bool
     @EnvironmentObject private var look: Look
     @EnvironmentObject private var stage: Stage
@@ -340,6 +341,7 @@ struct Browser: View {
                 Menu {
                     Button("Music Library Statistics") { listeningTool = .statistics }
                     Button("Time-based playback") { listeningTool = .timed }
+                    Button("Smart Playlists") { smartOpen = true }
                 } label: {
                     Image(systemName: "ellipsis.circle").font(.title3).frame(width: 32, height: 36)
                 }.accessibilityLabel("Library tools")
@@ -375,6 +377,7 @@ struct Browser: View {
         // The search line takes the place of the bar at the top, so the space goes to the albums.
         .navigationTitle("Library")
         .sheet(item: $listeningTool) { tool in ListeningTools(tool: tool) }
+        .sheet(isPresented: $smartOpen) { SmartPlaylistPage() }
         .toolbar(.hidden,for:.navigationBar)
         .skinned()
         .task(id: SearchKey(text: query, grouped: library.shelf.titled, albums: library.shelf.albums.count)) {
@@ -725,6 +728,7 @@ struct MoveButton: View {
 }
 
 struct Collections: View {
+    @State private var smartOpen = false
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var keeper: Keeper
     @EnvironmentObject private var look: Look
@@ -745,6 +749,7 @@ struct Collections: View {
             if needle.isEmpty { all } else { results }
         }
         .navigationTitle("Playlists")
+        .sheet(isPresented: $smartOpen) { SmartPlaylistPage() }
         .skinned()
         .searchable(text:$query,prompt:"Playlists and the songs in them")
         .alert("New playlist",isPresented:$adding) {
@@ -756,6 +761,7 @@ struct Collections: View {
     private var all: some View {
         List {
             Section {
+                Button { smartOpen = true } label: { Label("Smart Playlists", systemImage: "wand.and.stars") }
                 NavigationLink { MixView(kind:.favourites) } label: { Label("Favourites",systemImage:"heart.fill") }
                 NavigationLink { GenresView() } label: { Label("Genres",systemImage:"guitars.fill") }
                 NavigationLink { ContinueView() } label: { Label("Continue listening",systemImage:"play.circle") }
